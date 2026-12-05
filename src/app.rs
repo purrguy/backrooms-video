@@ -2,22 +2,82 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, Sense,
+    Stroke, StrokeKind,
+};
 
 use crate::decode::{self, Decoder, VideoInfo};
 use crate::sim::Sim;
 
-const BG: Color32 = Color32::from_rgb(7, 7, 9);
-const TRACK: Color32 = Color32::from_rgb(30, 30, 35);
-const TRACK_FILL: Color32 = Color32::from_rgb(96, 74, 120);
-const PLAYHEAD: Color32 = Color32::from_rgb(225, 205, 255);
-const TICK_MARK: Color32 = Color32::from_rgba_premultiplied(70, 62, 88, 70);
+const BG: Color32 = Color32::from_rgb(9, 9, 12);
+const PANEL: Color32 = Color32::from_rgb(16, 16, 20);
+const PANEL2: Color32 = Color32::from_rgb(20, 20, 25);
+const LINE: Color32 = Color32::from_rgb(35, 35, 44);
+const TEXT: Color32 = Color32::from_rgb(233, 231, 240);
+const MUTED: Color32 = Color32::from_rgb(139, 135, 152);
+const DIM: Color32 = Color32::from_rgb(95, 91, 109);
+const ACCENT: Color32 = Color32::from_rgb(195, 169, 255);
+const ACCENT_LINE: Color32 = Color32::from_rgba_premultiplied(69, 60, 90, 90);
+const ACCENT_SOFT: Color32 = Color32::from_rgba_premultiplied(21, 19, 28, 28);
+const DANGER: Color32 = Color32::from_rgb(255, 143, 143);
+const GREEN: Color32 = Color32::from_rgb(125, 191, 139);
+
+struct Preset {
+    name: &'static str,
+    tick: f64,
+    decay: f32,
+    memory: f32,
+    blur: f32,
+    colors: f32,
+    warp: f32,
+}
+
+const PRESETS: [Preset; 4] = [
+    Preset {
+        name: "slow rot",
+        tick: 5.0,
+        decay: 0.35,
+        memory: 0.08,
+        blur: 0.5,
+        colors: 12.0,
+        warp: 0.5,
+    },
+    Preset {
+        name: "codec death",
+        tick: 1.0,
+        decay: 0.8,
+        memory: 0.04,
+        blur: 0.7,
+        colors: 5.0,
+        warp: 0.8,
+    },
+    Preset {
+        name: "long exposure",
+        tick: 8.0,
+        decay: 0.25,
+        memory: 0.03,
+        blur: 0.3,
+        colors: 20.0,
+        warp: 0.4,
+    },
+    Preset {
+        name: "heat death",
+        tick: 15.0,
+        decay: 0.7,
+        memory: 0.05,
+        blur: 0.8,
+        colors: 4.0,
+        warp: 0.9,
+    },
+];
 
 enum Action {
     Open(PathBuf),
     Seek(f64),
     ResetMemory,
     Restart,
+    Preset(usize),
 }
 
 pub struct App {
@@ -28,6 +88,7 @@ pub struct App {
 
     path: Option<PathBuf>,
     path_input: String,
+    show_path: bool,
     duration: f64,
     playing: bool,
     ended: bool,
@@ -35,12 +96,78 @@ pub struct App {
     needs_upload: bool,
     last_update: Instant,
 
+    active_preset: Option<usize>,
     tick_secs: f64,
     decay: f32,
     memory: f32,
     blur: f32,
     colors: f32,
     warp: f32,
+}
+
+pub fn install_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = PANEL2;
+    visuals.faint_bg_color = PANEL2;
+    visuals.override_text_color = Some(TEXT);
+    visuals.selection.bg_fill = ACCENT_SOFT;
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.hyperlink_color = ACCENT;
+
+    visuals.widgets.noninteractive.bg_fill = PANEL;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 41, 51);
+    visuals.widgets.inactive.weak_bg_fill = PANEL2;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, MUTED);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 48, 66);
+    visuals.widgets.hovered.weak_bg_fill = PANEL2;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_LINE);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+
+    visuals.widgets.active.bg_fill = ACCENT_SOFT;
+    visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
+
+    for widgets in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widgets.corner_radius = CornerRadius::same(6);
+    }
+
+    ctx.set_theme(egui::Theme::Dark);
+
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.visuals = visuals;
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(10.0, 6.0);
+    style.spacing.slider_width = 160.0;
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(12.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(11.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(9.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, FontId::proportional(15.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, FontId::monospace(9.5));
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 impl App {
@@ -52,18 +179,20 @@ impl App {
             texture: None,
             path: None,
             path_input: String::new(),
+            show_path: false,
             duration: 0.0,
             playing: false,
             ended: false,
             error: None,
             needs_upload: false,
             last_update: Instant::now(),
-            tick_secs: 3.0,
-            decay: 0.45,
-            memory: 0.06,
-            blur: 0.6,
-            colors: 10.0,
-            warp: 0.7,
+            active_preset: Some(0),
+            tick_secs: 5.0,
+            decay: 0.35,
+            memory: 0.08,
+            blur: 0.5,
+            colors: 12.0,
+            warp: 0.5,
         };
 
         if let Some(path) = initial {
@@ -152,6 +281,39 @@ impl App {
         self.last_update = Instant::now();
     }
 
+    fn apply_preset(&mut self, index: usize) {
+        let preset = &PRESETS[index];
+        self.tick_secs = preset.tick;
+        self.decay = preset.decay;
+        self.memory = preset.memory;
+        self.blur = preset.blur;
+        self.colors = preset.colors;
+        self.warp = preset.warp;
+        self.active_preset = Some(index);
+
+        if let Some(sim) = self.sim.as_mut() {
+            sim.tick_secs = preset.tick;
+            sim.decay = preset.decay;
+            sim.memory = preset.memory;
+            sim.blur = preset.blur;
+            sim.colors = preset.colors;
+            sim.warp = preset.warp;
+            sim.realign_ticks();
+            sim.restart_memory();
+        }
+        self.needs_upload = true;
+    }
+
+    fn time(&self) -> f64 {
+        self.sim.as_ref().map_or(0.0, |sim| sim.time)
+    }
+
+    fn next_tick_in(&self) -> f64 {
+        let time = self.time();
+        let secs = self.tick_secs.max(0.05);
+        (((time / secs).floor() + 1.0) * secs - time).max(0.0)
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| {
             i.raw
@@ -181,12 +343,10 @@ impl App {
             self.toggle_play();
         }
         if left {
-            let t = self.sim.as_ref().map_or(0.0, |s| s.time);
-            self.seek(t - 5.0);
+            self.seek(self.time() - 5.0);
         }
         if right {
-            let t = self.sim.as_ref().map_or(0.0, |s| s.time);
-            self.seek(t + 5.0);
+            self.seek(self.time() + 5.0);
         }
     }
 
@@ -266,214 +426,512 @@ impl App {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new("BACKROOMS").strong());
-            ui.separator();
+    fn rail(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        ui.label(RichText::new("BACKROOMS").size(15.0).strong());
+        ui.label(RichText::new("VIDEO MEMORY").size(8.5).color(DIM));
+        ui.add_space(18.0);
 
-            ui.label("video");
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.path_input)
-                    .desired_width(460.0)
-                    .hint_text("/path/to/video.mp4"),
-            );
-
-            let open_clicked = ui.button("open").clicked();
-            let enter_pressed =
-                response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-            if open_clicked || enter_pressed {
-                let text = self.path_input.trim();
-                if !text.is_empty() {
-                    *action = Some(Action::Open(PathBuf::from(text)));
+        Frame::new()
+            .fill(PANEL2)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                let (thumb, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 56.0), Sense::hover());
+                ui.painter().rect_filled(
+                    thumb,
+                    CornerRadius::same(6),
+                    Color32::from_rgb(118, 103, 60),
+                );
+                for i in 0..7 {
+                    let y = thumb.top() + 7.0 + i as f32 * 7.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(thumb.left() + 2.0, y),
+                            egui::pos2(thumb.right() - 2.0, y),
+                        ],
+                        Stroke::new(1.0, Color32::from_black_alpha(30)),
+                    );
                 }
-            }
 
-            if let Some(info) = &self.video {
-                ui.separator();
-                ui.label(format!(
-                    "{}×{} · {:.2} fps",
-                    info.width, info.height, info.fps
-                ));
-            }
-        });
+                ui.add_space(6.0);
+                let name = self
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("no video loaded");
+                ui.label(RichText::new(name).size(11.0));
+                let meta = match &self.video {
+                    Some(info) => format!(
+                        "{} · {}×{} · {:.0}fps",
+                        fmt_clock(self.duration),
+                        info.width,
+                        info.height,
+                        info.fps
+                    ),
+                    None => "drop a file or open below".to_owned(),
+                };
+                ui.label(RichText::new(meta).size(8.0).monospace().color(DIM));
+
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 24.0],
+                        egui::Button::new(RichText::new("change video").size(9.5))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    self.show_path = !self.show_path;
+                }
+
+                if self.show_path {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.path_input)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("/path/to/video.mp4"),
+                    );
+                    let enter =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui
+                        .add_sized([ui.available_width(), 24.0], egui::Button::new("open"))
+                        .clicked()
+                        || enter
+                    {
+                        let text = self.path_input.trim();
+                        if !text.is_empty() {
+                            *action = Some(Action::Open(PathBuf::from(text)));
+                            self.show_path = false;
+                        }
+                    }
+                }
+            });
 
         if let Some(error) = &self.error {
-            ui.colored_label(Color32::from_rgb(245, 120, 120), error);
+            ui.add_space(6.0);
+            ui.label(RichText::new(error).size(8.5).color(DANGER));
         }
+
+        ui.add_space(18.0);
+        ui.label(RichText::new("PRESETS").size(8.5).color(DIM));
+        ui.add_space(2.0);
+        for (index, preset) in PRESETS.iter().enumerate() {
+            let active = self.active_preset == Some(index);
+            let fill = if active {
+                ACCENT_SOFT
+            } else {
+                Color32::TRANSPARENT
+            };
+            let stroke = if active {
+                Stroke::new(1.0, ACCENT_LINE)
+            } else {
+                Stroke::new(1.0, Color32::TRANSPARENT)
+            };
+            let color = if active { TEXT } else { MUTED };
+
+            if ui
+                .add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::Button::new(RichText::new(preset.name).size(11.0).color(color))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(7)),
+                )
+                .clicked()
+            {
+                *action = Some(Action::Preset(index));
+            }
+        }
+
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.label(
+                RichText::new("no ai · no network · offline")
+                    .size(8.0)
+                    .monospace()
+                    .color(DIM),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "memory {:.0}% · tile 7/144",
+                    self.sim.as_ref().map_or(100.0, |sim| sim.memory_percent())
+                ))
+                .size(8.0)
+                .monospace()
+                .color(DIM),
+            );
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.0, GREEN);
+                ui.label(RichText::new("local").size(8.0).monospace().color(DIM));
+            });
+        });
+    }
+
+    fn topbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            let (status, color) = if self.sim.is_none() {
+                ("IDLE", DIM)
+            } else if self.playing {
+                ("FORGETTING", ACCENT)
+            } else {
+                ("PAUSED", MUTED)
+            };
+
+            Frame::new()
+                .fill(if self.playing {
+                    ACCENT_SOFT
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if self.playing { ACCENT_LINE } else { LINE },
+                ))
+                .corner_radius(CornerRadius::same(99))
+                .inner_margin(Margin::symmetric(9, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, color);
+                        ui.label(RichText::new(status).size(8.5).monospace().color(color));
+                    });
+                });
+
+            if self.sim.is_some() {
+                ui.label(
+                    RichText::new(format!("next forget in {:.1}s", self.next_tick_in()))
+                        .size(8.5)
+                        .monospace()
+                        .color(MUTED),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let line = if self.sim.is_none() {
+                    "drop a video".to_owned()
+                } else {
+                    format!(
+                        "{} · {}",
+                        if self.playing { "PLAYING" } else { "PAUSED" },
+                        fmt_time(self.time())
+                    )
+                };
+                ui.label(RichText::new(line).size(8.5).monospace().color(DIM));
+            });
+        });
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        ui.add_space(4.0);
-        ui.heading("forget");
-        ui.label("Every tick, the memory is damaged, then partly re-grounded in the live frame.");
-        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(RichText::new("forget").size(14.0).strong());
+                ui.label(
+                    RichText::new(
+                        "Every tick, the memory is damaged, then partly re-grounded in the live frame.",
+                    )
+                    .size(9.5)
+                    .color(DIM),
+                );
+                ui.add_space(16.0);
 
-        ui.add(
-            egui::Slider::new(&mut self.tick_secs, 0.25..=30.0)
-                .logarithmic(true)
-                .text("tick (s)"),
-        );
-        ui.add(egui::Slider::new(&mut self.decay, 0.0..=1.0).text("decay"));
-        ui.add(egui::Slider::new(&mut self.memory, 0.01..=0.5).text("memory blend"));
+                ui.spacing_mut().slider_width = ui.available_width();
+                let mut changed = false;
 
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.heading("look");
-        ui.add(egui::Slider::new(&mut self.blur, 0.0..=1.0).text("blur"));
-        ui.add(
-            egui::Slider::new(&mut self.colors, 2.0..=32.0)
-                .step_by(1.0)
-                .text("colours"),
-        );
-        ui.add(egui::Slider::new(&mut self.warp, 0.0..=1.0).text("warp"));
+                changed |= {
+                    slider_label(ui, "tick interval", &format!("{:.1} s", self.tick_secs));
+                    ui.add(
+                        egui::Slider::new(&mut self.tick_secs, 0.25..=30.0)
+                            .logarithmic(true)
+                            .show_value(false),
+                    )
+                    .changed()
+                };
+                ui.add_space(8.0);
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(6.0);
+                changed |= {
+                    slider_label(ui, "decay", &format!("{:.2}", self.decay));
+                    ui.add(
+                        egui::Slider::new(&mut self.decay, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
+                ui.add_space(8.0);
 
-        if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new("reset memory"),
-            )
-            .clicked()
-        {
-            *action = Some(Action::ResetMemory);
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new("restart from 0:00"),
-            )
-            .clicked()
-        {
-            *action = Some(Action::Restart);
-        }
+                changed |= {
+                    slider_label(ui, "memory blend", &format!("{:.2}", self.memory));
+                    ui.add(
+                        egui::Slider::new(&mut self.memory, 0.01..=0.5)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
 
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.small("space play/pause · ←/→ seek 5s · drop a file anywhere");
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("LOOK").size(8.5).strong().color(DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("advanced").size(8.0).color(DIM));
+                    });
+                });
+                ui.add_space(4.0);
+
+                changed |= {
+                    slider_label(ui, "blur", &format!("{:.2}", self.blur));
+                    ui.add(
+                        egui::Slider::new(&mut self.blur, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
+                ui.add_space(8.0);
+
+                changed |= {
+                    slider_label(ui, "colours", &format!("{:.0}", self.colors));
+                    ui.add(
+                        egui::Slider::new(&mut self.colors, 2.0..=32.0)
+                            .step_by(1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
+                ui.add_space(8.0);
+
+                changed |= {
+                    slider_label(ui, "warp", &format!("{:.2}", self.warp));
+                    ui.add(
+                        egui::Slider::new(&mut self.warp, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
+
+                if changed {
+                    self.active_preset = None;
+                }
+
+                ui.add_space(18.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 32.0],
+                        egui::Button::new("reset memory")
+                            .fill(ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0, ACCENT_LINE))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::ResetMemory);
+                }
+                ui.add_space(6.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 32.0],
+                        egui::Button::new("restart from 0:00")
+                            .fill(PANEL2)
+                            .stroke(Stroke::new(1.0, LINE))
+                            .corner_radius(CornerRadius::same(8)),
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::Restart);
+                }
+
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new("space  play / pause\n← →    seek 5s\ndrop   open a video")
+                        .size(8.0)
+                        .monospace()
+                        .color(DIM),
+                );
+            });
     }
 
     fn transport(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        ui.horizontal(|ui| {
-            let label = if self.playing { "pause" } else { "play" };
-            if ui.button(label).clicked() {
+        ui.horizontal_centered(|ui| {
+            let (label, color) = if self.playing {
+                ("II", ACCENT)
+            } else {
+                ("▶", ACCENT)
+            };
+
+            if ui
+                .add_sized(
+                    egui::vec2(38.0, 38.0),
+                    egui::Button::new(RichText::new(label).size(13.0).color(color))
+                        .fill(ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0, ACCENT_LINE))
+                        .corner_radius(CornerRadius::same(19)),
+                )
+                .clicked()
+            {
                 self.toggle_play();
             }
-            if ui.button("restart").clicked() {
-                *action = Some(Action::Restart);
-            }
 
-            let time = self.sim.as_ref().map_or(0.0, |s| s.time);
-            ui.monospace(format!("{} / {}", fmt_time(time), fmt_time(self.duration)));
-            ui.separator();
-            ui.label(format!("tick {:.2}s", self.tick_secs));
-
-            if self.ended {
-                ui.colored_label(Color32::from_gray(140), "end");
-            }
-        });
-
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 22.0),
-            Sense::click_and_drag(),
-        );
-
-        let time = self.sim.as_ref().map_or(0.0, |s| s.time);
-        let duration = self.duration;
-        let progress = if duration > 0.0 {
-            (time / duration).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(4), TRACK);
-
-        if progress > 0.0 {
-            let filled = Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.left() + rect.width() * progress, rect.bottom()),
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} / {}",
+                    fmt_time(self.time()),
+                    fmt_time(self.duration)
+                ))
+                .size(9.0)
+                .monospace()
+                .color(MUTED),
             );
-            painter.rect_filled(filled, CornerRadius::same(4), TRACK_FILL);
-        }
+            ui.add_space(8.0);
 
-        if duration > 0.0 && duration / self.tick_secs < 2_000.0 {
-            let mut marker = self.tick_secs;
-            while marker < duration {
-                let x = rect.left() + rect.width() * (marker / duration) as f32;
-                painter.line_segment(
-                    [
-                        egui::pos2(x, rect.top() + 3.0),
-                        egui::pos2(x, rect.bottom() - 3.0),
-                    ],
-                    Stroke::new(1.0, TICK_MARK),
+            let width = (ui.available_width() - 78.0).max(100.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, 18.0), Sense::click_and_drag());
+
+            let duration = self.duration;
+            let progress = if duration > 0.0 {
+                (self.time() / duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(5), PANEL2);
+
+            if progress > 0.0 {
+                let filled = Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.left() + rect.width() * progress, rect.bottom()),
                 );
-                marker += self.tick_secs;
+                painter.rect_filled(filled, CornerRadius::same(5), ACCENT_SOFT);
             }
-        }
 
-        let x = rect.left() + rect.width() * progress;
-        painter.line_segment(
-            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            Stroke::new(2.0, PLAYHEAD),
-        );
-
-        if response.hovered() {
-            if let Some(pointer) = ui.ctx().pointer_hover_pos() {
-                if rect.contains(pointer) {
+            if duration > 0.0 && duration / self.tick_secs < 2_000.0 {
+                let mut marker = self.tick_secs;
+                while marker < duration {
+                    let x = rect.left() + rect.width() * (marker / duration) as f32;
                     painter.line_segment(
                         [
-                            egui::pos2(pointer.x, rect.top()),
-                            egui::pos2(pointer.x, rect.bottom()),
+                            egui::pos2(x, rect.top() + 3.0),
+                            egui::pos2(x, rect.bottom() - 3.0),
                         ],
-                        Stroke::new(1.0, Color32::from_gray(180)),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(195, 169, 255, 45)),
                     );
+                    marker += self.tick_secs;
                 }
             }
-        }
 
-        if duration > 0.0 && (response.clicked() || response.drag_stopped()) {
-            if let Some(pointer) = response.interact_pointer_pos() {
-                let fraction = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                *action = Some(Action::Seek(fraction as f64 * duration));
+            let x = rect.left() + rect.width() * progress;
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                Stroke::new(2.0, ACCENT),
+            );
+
+            if response.hovered() {
+                if let Some(pointer) = ui.ctx().pointer_hover_pos() {
+                    if rect.contains(pointer) {
+                        painter.line_segment(
+                            [
+                                egui::pos2(pointer.x, rect.top()),
+                                egui::pos2(pointer.x, rect.bottom()),
+                            ],
+                            Stroke::new(1.0, Color32::from_gray(180)),
+                        );
+                    }
+                }
             }
-        }
+
+            if duration > 0.0 && (response.clicked() || response.drag_stopped()) {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let fraction = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    *action = Some(Action::Seek(fraction as f64 * duration));
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("tick {:.1}s", self.tick_secs))
+                    .size(8.5)
+                    .monospace()
+                    .color(MUTED),
+            );
+        });
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(rect, CornerRadius::same(0), BG);
+        let stage = ui.available_rect_before_wrap();
+        let painter = ui.painter();
+
+        painter.rect_filled(stage, CornerRadius::same(12), Color32::from_rgb(18, 16, 12));
+        painter.rect_stroke(
+            stage,
+            CornerRadius::same(12),
+            Stroke::new(1.0, Color32::from_rgb(42, 39, 51)),
+            StrokeKind::Inside,
+        );
 
         let (Some(sim), Some(texture)) = (self.sim.as_ref(), self.texture.as_ref()) else {
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "drop a video here\nor paste a path above",
-                FontId::proportional(18.0),
-                Color32::from_gray(110),
-            );
+            draw_empty_stage(painter, stage);
             return;
         };
 
         let image_aspect = sim.w as f32 / sim.h as f32;
-        let available = rect.size();
+        let available = stage.size() - egui::vec2(2.0, 2.0);
         let size = if available.x / available.y > image_aspect {
             egui::vec2(available.y * image_aspect, available.y)
         } else {
             egui::vec2(available.x, available.x / image_aspect)
         };
 
-        let image_rect = Rect::from_center_size(rect.center(), size);
-        ui.painter().image(
+        let image_rect = Rect::from_center_size(stage.center(), size);
+        painter.image(
             texture.id(),
             image_rect,
             Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE,
+        );
+
+        let pill = Rect::from_min_size(stage.min + egui::vec2(14.0, 14.0), egui::vec2(184.0, 24.0));
+        painter.rect_filled(pill, CornerRadius::same(12), Color32::from_black_alpha(160));
+        painter.text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            format!("memory {:.0}% · reconstructed", sim.memory_percent()),
+            FontId::monospace(8.5),
+            Color32::from_rgb(220, 215, 232),
+        );
+
+        painter.text(
+            egui::pos2(stage.left() + 16.0, stage.bottom() - 12.0),
+            Align2::LEFT_BOTTOM,
+            format!(
+                "tick {:.1}s · next {:.1}s",
+                self.tick_secs,
+                self.next_tick_in()
+            ),
+            FontId::monospace(8.0),
+            Color32::from_rgba_unmultiplied(240, 235, 250, 150),
+        );
+        painter.text(
+            egui::pos2(stage.right() - 16.0, stage.bottom() - 12.0),
+            Align2::RIGHT_BOTTOM,
+            format!(
+                "{}×{} preview · {:.0} fps",
+                sim.w,
+                sim.h,
+                self.video.as_ref().map_or(30.0, |info| info.fps)
+            ),
+            FontId::monospace(8.0),
+            Color32::from_rgba_unmultiplied(240, 235, 250, 150),
         );
     }
 
@@ -488,6 +946,7 @@ impl App {
                 }
             }
             Some(Action::Restart) => self.seek(0.0),
+            Some(Action::Preset(index)) => self.apply_preset(index),
             None => {}
         }
     }
@@ -501,22 +960,45 @@ impl eframe::App for App {
         self.handle_input(&ctx);
         self.advance(&ctx);
 
-        egui::Panel::top("top")
-            .resizable(false)
-            .show(ui, |ui| self.top_bar(ui, &mut action));
+        egui::Panel::left("rail")
+            .exact_size(216.0)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(16, 20)),
+            )
+            .show(ui, |ui| self.rail(ui, &mut action));
 
         egui::Panel::right("inspector")
-            .default_size(310.0)
-            .resizable(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui, &mut action));
-            });
+            .exact_size(300.0)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 20)),
+            )
+            .show(ui, |ui| self.inspector(ui, &mut action));
+
+        egui::Panel::top("topbar")
+            .exact_size(54.0)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .show(ui, |ui| self.topbar(ui));
 
         egui::Panel::bottom("transport")
-            .resizable(false)
+            .exact_size(82.0)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
             .show(ui, |ui| self.transport(ui, &mut action));
 
-        egui::CentralPanel::no_frame().show(ui, |ui| self.preview(ui));
+        egui::CentralPanel::no_frame()
+            .frame(Frame::new().fill(BG).inner_margin(Margin::same(18)))
+            .show(ui, |ui| self.preview(ui));
 
         self.apply_settings();
         let acted = action.is_some();
@@ -526,6 +1008,77 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+fn slider_label(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(10.5).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(value).size(9.0).monospace());
+        });
+    });
+    ui.add_space(1.0);
+}
+
+fn draw_empty_stage(painter: &egui::Painter, rect: Rect) {
+    let floor_y = rect.top() + rect.height() * 0.72;
+    let wall = Rect::from_min_max(rect.min, egui::pos2(rect.right(), floor_y));
+    let floor = Rect::from_min_max(egui::pos2(rect.left(), floor_y), rect.max);
+
+    painter.rect_filled(wall, CornerRadius::same(0), Color32::from_rgb(159, 143, 88));
+    painter.rect_filled(floor, CornerRadius::same(0), Color32::from_rgb(79, 67, 37));
+    painter.rect_filled(
+        Rect::from_min_max(
+            egui::pos2(rect.left(), floor_y - 7.0),
+            egui::pos2(rect.right(), floor_y),
+        ),
+        CornerRadius::same(0),
+        Color32::from_rgb(91, 76, 44),
+    );
+
+    let mut x = rect.left();
+    while x < rect.right() {
+        painter.line_segment(
+            [egui::pos2(x, wall.top()), egui::pos2(x, wall.bottom())],
+            Stroke::new(1.0, Color32::from_rgb(150, 134, 82)),
+        );
+        x += 18.0;
+    }
+
+    let door = Rect::from_min_size(
+        egui::pos2(
+            rect.right() - rect.width() * 0.34,
+            floor_y - rect.height() * 0.5,
+        ),
+        egui::vec2(rect.width() * 0.15, rect.height() * 0.5),
+    );
+    painter.rect_filled(door, CornerRadius::same(0), Color32::from_rgb(16, 14, 10));
+
+    // Soft vignette from four translucent edges.
+    let edge = rect.width().min(rect.height()) * 0.09;
+    for band in [
+        Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + edge)),
+        Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - edge), rect.max),
+        Rect::from_min_max(rect.min, egui::pos2(rect.left() + edge, rect.bottom())),
+        Rect::from_min_max(egui::pos2(rect.right() - edge, rect.top()), rect.max),
+    ] {
+        painter.rect_filled(band, CornerRadius::same(0), Color32::from_black_alpha(40));
+    }
+
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "drop a video here",
+        FontId::proportional(15.0),
+        Color32::from_rgba_unmultiplied(255, 250, 230, 150),
+    );
+    painter.text(
+        rect.center() + egui::vec2(0.0, 20.0),
+        Align2::CENTER_CENTER,
+        "or use change video in the left rail",
+        FontId::proportional(10.0),
+        Color32::from_rgba_unmultiplied(255, 250, 230, 90),
+    );
 }
 
 fn fmt_time(seconds: f64) -> String {
@@ -539,4 +1092,11 @@ fn fmt_time(seconds: f64) -> String {
     } else {
         format!("{minutes}:{secs:04.1}")
     }
+}
+
+fn fmt_clock(seconds: f64) -> String {
+    let seconds = seconds.max(0.0);
+    let minutes = (seconds / 60.0) as u64;
+    let secs = seconds % 60.0;
+    format!("{minutes}:{secs:02.0}")
 }

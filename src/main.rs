@@ -19,7 +19,7 @@ fn main() -> eframe::Result {
         "Backrooms Video",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
+            app::install_style(&cc.egui_ctx);
             Ok(Box::new(app::App::new(initial)))
         }),
     )

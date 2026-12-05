@@ -88,6 +88,12 @@ impl Sim {
         &self.feedback
     }
 
+    /// A rough 0–100 readout of how much of the picture is still "remembered".
+    pub fn memory_percent(&self) -> f32 {
+        let average_age = self.ages.iter().sum::<f32>() / self.ages.len().max(1) as f32;
+        (100.0 * (1.0 - average_age * 0.85)).clamp(0.0, 100.0)
+    }
+
     /// Feed one decoded RGBA frame from the video.
     pub fn set_frame(&mut self, frame: &[u8]) {
         if frame.len() != self.frame.len() {
