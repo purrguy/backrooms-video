@@ -1,0 +1,23 @@
+[package]
+name = "backrooms-video"
+version = "0.1.0"
+edition = "2024"
+description = "Local video memory-decay player. Every tick, the picture forgets a little more."
+publish = false
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+
+[profile.release]
+lto = "thin"
+strip = true
+opt-level = 3
+panic = "abort"
+
+[profile.dev]
+debug = 0

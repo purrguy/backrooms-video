@@ -1,0 +1,15 @@
+/target
+
+# media files are never committed
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.wav
+*.flac
+
+# editor / OS noise
+.DS_Store
+*.swp
+.idea/

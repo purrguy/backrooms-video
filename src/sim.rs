@@ -1,0 +1,530 @@
+//! The forgetting model.
+//!
+//! The picture on screen is not the video frame. It is a `feedback` buffer
+//! that gets nudged toward each live frame, then deliberately damaged every
+//! tick. Because damage is applied to the already-damaged buffer, errors
+//! compound: the image slowly becomes a reconstruction, not a copy.
+
+pub const TILE_COLS: usize = 16;
+pub const TILE_ROWS: usize = 9;
+
+/// Ordered dithering pattern, used when the palette collapses.
+const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+pub struct Sim {
+    pub w: usize,
+    pub h: usize,
+
+    /// Video position in seconds. Advanced by the UI, not by the decoder.
+    pub time: f64,
+
+    /// How often the memory is damaged.
+    pub tick_secs: f64,
+    /// Global strength of a decay tick, 0..1.
+    pub decay: f32,
+    /// How strongly each new frame overwrites the memory, 0..1.
+    pub memory: f32,
+    /// How much blur a tick introduces, 0..1.
+    pub blur: f32,
+    /// Palette size before decay (>= 2).
+    pub colors: f32,
+    /// How far pixels are displaced by a tick, 0..1.
+    pub warp: f32,
+
+    feedback: Vec<u8>,
+    frame: Vec<u8>,
+    warped: Vec<u8>,
+    blur_tmp: Vec<u8>,
+    blurred: Vec<u8>,
+
+    has_frame: bool,
+    new_frame: bool,
+    anchor: bool,
+    dirty: bool,
+    damage_clock: u8,
+
+    next_tick: f64,
+    seed: u64,
+    rng: u64,
+    ages: [f32; TILE_COLS * TILE_ROWS],
+}
+
+impl Sim {
+    pub fn new(w: usize, h: usize, seed: u64) -> Self {
+        assert!(w >= 2 && h >= 2, "video must be at least 2x2");
+
+        let len = w * h * 4;
+        let mut feedback = vec![0u8; len];
+        fill_dark(&mut feedback);
+
+        Self {
+            w,
+            h,
+            time: 0.0,
+            tick_secs: 3.0,
+            decay: 0.45,
+            memory: 0.06,
+            blur: 0.6,
+            colors: 10.0,
+            warp: 0.7,
+            feedback,
+            frame: vec![0u8; len],
+            warped: vec![0u8; len],
+            blur_tmp: vec![0u8; len],
+            blurred: vec![0u8; len],
+            has_frame: false,
+            new_frame: false,
+            anchor: true,
+            dirty: true,
+            damage_clock: 0,
+            next_tick: 3.0,
+            seed: seed | 1,
+            rng: seed | 1,
+            ages: [0.0; TILE_COLS * TILE_ROWS],
+        }
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.feedback
+    }
+
+    /// Feed one decoded RGBA frame from the video.
+    pub fn set_frame(&mut self, frame: &[u8]) {
+        if frame.len() != self.frame.len() {
+            return;
+        }
+        self.frame.copy_from_slice(frame);
+        self.has_frame = true;
+        self.new_frame = true;
+
+        if self.anchor {
+            // First frame after a seek: re-ground the memory completely.
+            self.feedback.copy_from_slice(frame);
+            self.anchor = false;
+            self.dirty = true;
+        }
+    }
+
+    /// Move to a new video position and forget everything after it.
+    pub fn reset(&mut self, time: f64) {
+        fill_dark(&mut self.feedback);
+        self.time = time;
+        self.has_frame = false;
+        self.new_frame = false;
+        self.anchor = true;
+        self.dirty = true;
+        self.damage_clock = 0;
+        self.ages = [0.0; TILE_COLS * TILE_ROWS];
+        self.rng = (self.seed ^ time.to_bits()) | 1;
+        self.next_tick = next_tick_after(time, self.tick_secs);
+    }
+
+    /// Drop the accumulated decay but keep playing from the current frame.
+    pub fn restart_memory(&mut self) {
+        if self.has_frame {
+            self.feedback.copy_from_slice(&self.frame);
+        } else {
+            fill_dark(&mut self.feedback);
+            self.anchor = true;
+        }
+        self.ages = [0.0; TILE_COLS * TILE_ROWS];
+        self.rng = self.seed;
+        self.next_tick = next_tick_after(self.time, self.tick_secs);
+        self.damage_clock = 0;
+        self.dirty = true;
+    }
+
+    /// Re-align tick boundaries after the interval slider changes.
+    pub fn realign_ticks(&mut self) {
+        self.next_tick = next_tick_after(self.time, self.tick_secs);
+    }
+
+    /// Advance the clock by `dt` seconds and apply any ticks that are due.
+    pub fn advance(&mut self, dt: f64) {
+        if !self.has_frame {
+            return;
+        }
+
+        self.time += dt.max(0.0);
+
+        let mut ticks = 0;
+        while self.time >= self.next_tick && ticks < 8 {
+            self.decay_tick();
+            self.next_tick += self.tick_secs.max(0.05);
+            ticks += 1;
+        }
+
+        if self.new_frame {
+            self.blend();
+            // Re-damaging every other frame is enough to keep the corruption
+            // from washing out, and keeps the CPU cost under a 30 fps budget.
+            self.damage_clock ^= 1;
+            if self.damage_clock == 0 {
+                self.light_damage();
+            }
+            self.new_frame = false;
+            self.dirty = true;
+        }
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        let dirty = self.dirty;
+        self.dirty = false;
+        dirty
+    }
+
+    fn rand_f32(&mut self) -> f32 {
+        // xorshift64: tiny, deterministic, good enough for texture noise.
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Pull the memory slightly toward the newest video frame.
+    fn blend(&mut self) {
+        let rate = (self.memory.clamp(0.0, 1.0) * 256.0) as u32;
+        if rate == 0 {
+            return;
+        }
+        let inv = 256 - rate;
+
+        for (memory, live) in self
+            .feedback
+            .chunks_exact_mut(4)
+            .zip(self.frame.chunks_exact(4))
+        {
+            for c in 0..3 {
+                memory[c] = ((memory[c] as u32 * inv + live[c] as u32 * rate) >> 8) as u8;
+            }
+            memory[3] = 255;
+        }
+    }
+
+    /// A cheap version of the decay, applied to every new frame.
+    ///
+    /// Without this, the live video would quickly wash the damage out between
+    /// ticks. Re-damaging each new frame is what makes the forgetting stick.
+    fn light_damage(&mut self) {
+        if self.ages.iter().all(|age| *age == 0.0) {
+            return;
+        }
+
+        let w = self.w;
+        let h = self.h;
+
+        warp_pass(
+            &self.feedback,
+            &mut self.warped,
+            w,
+            h,
+            &self.ages,
+            self.seed,
+            self.decay * 0.08,
+            self.warp,
+        );
+        quantize_pass(
+            &self.warped,
+            &self.warped,
+            &mut self.feedback,
+            w,
+            h,
+            &self.ages,
+            self.seed,
+            self.decay * 0.35,
+            self.colors,
+        );
+    }
+
+    /// One act of forgetting: age tiles, warp, blur, collapse the palette.
+    fn decay_tick(&mut self) {
+        for i in 0..self.ages.len() {
+            let roll = self.rand_f32();
+            let bump = self.decay * (0.08 + 0.5 * self.rand_f32());
+            // A few tiles snap back: the memory re-grounds itself, badly.
+            let snap_back = self.rand_f32() < 0.015;
+
+            let age = &mut self.ages[i];
+            if roll < 0.6 {
+                *age = (*age + bump).min(1.0);
+            }
+            if snap_back {
+                *age = 0.0;
+            }
+        }
+
+        let radius = 1 + (self.blur * 2.0) as usize;
+        let seed = self.seed;
+        let decay = self.decay;
+        let warp = self.warp;
+        let colors = self.colors;
+        let w = self.w;
+        let h = self.h;
+
+        let Sim {
+            feedback,
+            warped,
+            blur_tmp,
+            blurred,
+            ages,
+            ..
+        } = self;
+
+        warp_pass(feedback, warped, w, h, ages, seed, decay, warp);
+        blur_h(warped, blur_tmp, w, h, radius);
+        blur_v(blur_tmp, blurred, w, h, radius);
+        quantize_pass(warped, blurred, feedback, w, h, ages, seed, decay, colors);
+
+        self.dirty = true;
+    }
+}
+
+fn next_tick_after(time: f64, secs: f64) -> f64 {
+    let secs = secs.max(0.05);
+    ((time.max(0.0) / secs).floor() + 1.0) * secs
+}
+
+fn fill_dark(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&[12, 12, 16, 255]);
+    }
+}
+
+fn tile_age(ages: &[f32], w: usize, h: usize, x: usize, y: usize) -> f32 {
+    let tx = (x * TILE_COLS / w).min(TILE_COLS - 1);
+    let ty = (y * TILE_ROWS / h).min(TILE_ROWS - 1);
+    ages[ty * TILE_COLS + tx]
+}
+
+fn hash2(x: u32, y: u32, seed: u64) -> u32 {
+    let mut h = seed
+        ^ (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h as u32
+}
+
+fn warp_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    ages: &[f32],
+    seed: u64,
+    decay: f32,
+    warp: f32,
+) {
+    let max_x = w as isize - 1;
+    let max_y = h as isize - 1;
+
+    for y in 0..h {
+        for x in 0..w {
+            let age = tile_age(ages, w, h, x, y);
+            let strength = (age * decay * warp).clamp(0.0, 1.0);
+            let noise = hash2(x as u32, y as u32, seed);
+
+            let dx = (((noise & 0xFF) as f32 / 255.0) - 0.5) * strength * 64.0;
+            let dy = ((((noise >> 8) & 0xFF) as f32 / 255.0) - 0.5) * strength * 64.0;
+
+            let sx = (x as isize + dx.round() as isize).clamp(0, max_x) as usize;
+            let sy = (y as isize + dy.round() as isize).clamp(0, max_y) as usize;
+
+            // Older tiles also lose colour registration.
+            let chroma = (age * decay * 12.0) as isize;
+            let rx = (sx as isize + chroma).clamp(0, max_x) as usize;
+            let bx = (sx as isize - chroma).clamp(0, max_x) as usize;
+
+            let row = sy * w;
+            let di = (y * w + x) * 4;
+            let ri = (row + rx) * 4;
+            let gi = (row + sx) * 4;
+            let bi = (row + bx) * 4;
+
+            dst[di] = src[ri];
+            dst[di + 1] = src[gi + 1];
+            dst[di + 2] = src[bi + 2];
+            dst[di + 3] = 255;
+        }
+    }
+}
+
+fn blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let radius = radius.min(w.saturating_sub(1).max(1));
+    let max_x = w as isize - 1;
+
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for dx in -(radius as isize)..=(radius as isize) {
+                let sx = (x as isize + dx).clamp(0, max_x) as usize;
+                let i = (y * w + sx) * 4;
+                sum[0] += src[i] as u32;
+                sum[1] += src[i + 1] as u32;
+                sum[2] += src[i + 2] as u32;
+                count += 1;
+            }
+            let di = (y * w + x) * 4;
+            dst[di] = (sum[0] / count) as u8;
+            dst[di + 1] = (sum[1] / count) as u8;
+            dst[di + 2] = (sum[2] / count) as u8;
+            dst[di + 3] = 255;
+        }
+    }
+}
+
+fn blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let radius = radius.min(h.saturating_sub(1).max(1));
+    let max_y = h as isize - 1;
+
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for dy in -(radius as isize)..=(radius as isize) {
+                let sy = (y as isize + dy).clamp(0, max_y) as usize;
+                let i = (sy * w + x) * 4;
+                sum[0] += src[i] as u32;
+                sum[1] += src[i + 1] as u32;
+                sum[2] += src[i + 2] as u32;
+                count += 1;
+            }
+            let di = (y * w + x) * 4;
+            dst[di] = (sum[0] / count) as u8;
+            dst[di + 1] = (sum[1] / count) as u8;
+            dst[di + 2] = (sum[2] / count) as u8;
+            dst[di + 3] = 255;
+        }
+    }
+}
+
+fn quantize_pass(
+    base: &[u8],
+    blurred: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    ages: &[f32],
+    seed: u64,
+    decay: f32,
+    colors: f32,
+) {
+    for y in 0..h {
+        for x in 0..w {
+            let age = tile_age(ages, w, h, x, y);
+            let mix = (age * decay * 0.9).clamp(0.0, 1.0);
+
+            let levels = (2.0 + (colors.max(2.0) - 2.0) * (1.0 - 0.85 * mix)).clamp(2.0, 64.0);
+            let step = 255.0 / (levels - 1.0);
+            let dither = (BAYER[(y & 3) * 4 + (x & 3)] as f32 / 16.0 - 0.5) * step;
+            let noise = hash2(x as u32, y as u32, seed ^ 0xA5A5_5A5A);
+
+            let i = (y * w + x) * 4;
+            for c in 0..3 {
+                let base_c = base[i + c] as f32 * (1.0 - mix) + blurred[i + c] as f32 * mix;
+                let grain = ((((noise >> (c * 8)) & 0xFF) as f32 / 255.0) - 0.5) * 18.0 * mix;
+                let q = ((base_c + dither + grain) / step).round() * step;
+                dst[i + c] = q.clamp(0.0, 255.0) as u8;
+            }
+            dst[i + 3] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gradient(w: usize, h: usize) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                out[i] = (x * 255 / w.max(1)) as u8;
+                out[i + 1] = (y * 255 / h.max(1)) as u8;
+                out[i + 2] = ((x + y) * 127 / (w + h).max(1)) as u8;
+                out[i + 3] = 255;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ticks_change_the_picture() {
+        let (w, h) = (96, 54);
+        let mut sim = Sim::new(w, h, 7);
+        sim.tick_secs = 0.5;
+        sim.realign_ticks();
+        sim.decay = 1.0;
+        sim.memory = 0.0;
+        sim.blur = 1.0;
+        sim.warp = 1.0;
+        sim.colors = 4.0;
+
+        // First frame anchors the memory, second frame gives the tick something to damage.
+        sim.set_frame(&gradient(w, h));
+        let before = sim.pixels().to_vec();
+        sim.advance(0.6);
+        sim.set_frame(&gradient(w, h));
+        sim.advance(0.6);
+
+        assert_ne!(before, sim.pixels(), "decay must alter the feedback buffer");
+        assert!(sim.pixels().chunks_exact(4).all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn memory_moves_toward_new_frames() {
+        let (w, h) = (32, 18);
+        let mut sim = Sim::new(w, h, 3);
+        sim.memory = 0.5;
+        sim.tick_secs = 100.0;
+        sim.realign_ticks();
+
+        let mut black = vec![0u8; w * h * 4];
+        for px in black.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        sim.set_frame(&black);
+        sim.advance(0.01);
+        let white = vec![255u8; w * h * 4];
+        sim.set_frame(&white);
+        sim.advance(0.1);
+
+        let avg = sim
+            .pixels()
+            .chunks_exact(4)
+            .map(|px| px[0] as u32)
+            .sum::<u32>()
+            / (w * h) as u32;
+        assert!(
+            (80..=180).contains(&avg),
+            "feedback should blend halfway toward white, got {avg}"
+        );
+    }
+
+    #[test]
+    #[ignore = "perf check; run with --ignored --nocapture"]
+    fn perf_at_preview_resolution() {
+        let (w, h) = (crate::decode::PREVIEW_WIDTH, 540);
+        let mut sim = Sim::new(w, h, 1);
+        sim.tick_secs = 3.0;
+        sim.realign_ticks();
+
+        let frame = gradient(w, h);
+        sim.set_frame(&frame);
+        sim.advance(3.1);
+
+        let start = std::time::Instant::now();
+        for _ in 0..60 {
+            sim.set_frame(&frame);
+            sim.advance(1.0 / 30.0);
+        }
+        println!(
+            "{:.2} ms per frame (including ticks)",
+            start.elapsed().as_secs_f64() * 1000.0 / 60.0
+        );
+    }
+}
