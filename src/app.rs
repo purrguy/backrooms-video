@@ -31,6 +31,7 @@ struct Preset {
     blur: f32,
     colors: f32,
     warp: f32,
+    text: f32,
 }
 
 const PRESETS: [Preset; 4] = [
@@ -42,6 +43,7 @@ const PRESETS: [Preset; 4] = [
         blur: 0.5,
         colors: 12.0,
         warp: 0.5,
+        text: 0.55,
     },
     Preset {
         name: "codec death",
@@ -51,6 +53,7 @@ const PRESETS: [Preset; 4] = [
         blur: 0.7,
         colors: 5.0,
         warp: 0.8,
+        text: 0.9,
     },
     Preset {
         name: "long exposure",
@@ -60,6 +63,7 @@ const PRESETS: [Preset; 4] = [
         blur: 0.3,
         colors: 20.0,
         warp: 0.4,
+        text: 0.35,
     },
     Preset {
         name: "heat death",
@@ -69,6 +73,7 @@ const PRESETS: [Preset; 4] = [
         blur: 0.8,
         colors: 4.0,
         warp: 0.9,
+        text: 1.0,
     },
 ];
 
@@ -103,6 +108,7 @@ pub struct App {
     blur: f32,
     colors: f32,
     warp: f32,
+    text: f32,
 }
 
 pub fn install_style(ctx: &egui::Context) {
@@ -193,6 +199,7 @@ impl App {
             blur: 0.5,
             colors: 12.0,
             warp: 0.5,
+            text: 0.6,
         };
 
         if let Some(path) = initial {
@@ -217,6 +224,7 @@ impl App {
                 sim.blur = self.blur;
                 sim.colors = self.colors;
                 sim.warp = self.warp;
+                sim.text = self.text;
                 sim.reset(0.0);
 
                 self.duration = info.duration;
@@ -289,6 +297,7 @@ impl App {
         self.blur = preset.blur;
         self.colors = preset.colors;
         self.warp = preset.warp;
+        self.text = preset.text;
         self.active_preset = Some(index);
 
         if let Some(sim) = self.sim.as_mut() {
@@ -298,6 +307,7 @@ impl App {
             sim.blur = preset.blur;
             sim.colors = preset.colors;
             sim.warp = preset.warp;
+            sim.text = preset.text;
             sim.realign_ticks();
             sim.restart_memory();
         }
@@ -419,6 +429,7 @@ impl App {
         sim.blur = self.blur;
         sim.colors = self.colors;
         sim.warp = self.warp;
+        sim.text = self.text;
 
         if (sim.tick_secs - self.tick_secs).abs() > f64::EPSILON {
             sim.tick_secs = self.tick_secs;
@@ -717,6 +728,17 @@ impl App {
                     )
                     .changed()
                 };
+                ui.add_space(8.0);
+
+                changed |= {
+                    slider_label(ui, "text smudge", &format!("{:.2}", self.text));
+                    ui.add(
+                        egui::Slider::new(&mut self.text, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
 
                 if changed {
                     self.active_preset = None;
@@ -914,9 +936,10 @@ impl App {
             egui::pos2(stage.left() + 16.0, stage.bottom() - 12.0),
             Align2::LEFT_BOTTOM,
             format!(
-                "tick {:.1}s · next {:.1}s",
+                "tick {:.1}s · next {:.1}s · {} text tiles",
                 self.tick_secs,
-                self.next_tick_in()
+                self.next_tick_in(),
+                sim.text_tiles
             ),
             FontId::monospace(8.0),
             Color32::from_rgba_unmultiplied(240, 235, 250, 150),

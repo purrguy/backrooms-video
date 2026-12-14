@@ -30,6 +30,10 @@ pub struct Sim {
     pub colors: f32,
     /// How far pixels are displaced by a tick, 0..1.
     pub warp: f32,
+    /// How aggressively text-like regions are smudged, 0..1.
+    pub text: f32,
+    /// Number of text-like tiles the last tick thought it saw.
+    pub text_tiles: usize,
 
     feedback: Vec<u8>,
     frame: Vec<u8>,
@@ -67,6 +71,8 @@ impl Sim {
             blur: 0.6,
             colors: 10.0,
             warp: 0.7,
+            text: 0.6,
+            text_tiles: 0,
             feedback,
             frame: vec![0u8; len],
             warped: vec![0u8; len],
@@ -120,6 +126,7 @@ impl Sim {
         self.anchor = true;
         self.dirty = true;
         self.damage_clock = 0;
+        self.text_tiles = 0;
         self.ages = [0.0; TILE_COLS * TILE_ROWS];
         self.rng = (self.seed ^ time.to_bits()) | 1;
         self.next_tick = next_tick_after(time, self.tick_secs);
@@ -137,6 +144,7 @@ impl Sim {
         self.rng = self.seed;
         self.next_tick = next_tick_after(self.time, self.tick_secs);
         self.damage_clock = 0;
+        self.text_tiles = 0;
         self.dirty = true;
     }
 
@@ -281,7 +289,119 @@ impl Sim {
         blur_v(blur_tmp, blurred, w, h, radius);
         quantize_pass(warped, blurred, feedback, w, h, ages, seed, decay, colors);
 
+        self.smudge_text();
         self.dirty = true;
+    }
+
+    /// Heuristic "text recognition": high local edge density + contrast.
+    /// No model, no OCR — just enough to find glyph-like clutter and smear it.
+    fn smudge_text(&mut self) {
+        self.text_tiles = 0;
+        if self.text <= 0.001 || !self.has_frame {
+            return;
+        }
+
+        let w = self.w;
+        let h = self.h;
+        let block = 48;
+        let cols = w.div_ceil(block);
+        let rows = h.div_ceil(block);
+        let mut candidates: Vec<(usize, usize, f32)> = Vec::new();
+
+        for by in 0..rows {
+            for bx in 0..cols {
+                let x0 = bx * block;
+                let y0 = by * block;
+                let x1 = (x0 + block).min(w);
+                let y1 = (y0 + block).min(h);
+                if x1 < x0 + 8 || y1 < y0 + 8 {
+                    continue;
+                }
+                let score = text_score(&self.frame, w, x0, y0, x1, y1);
+                if score > 0.16 {
+                    candidates.push((bx, by, score));
+                }
+            }
+        }
+
+        self.text_tiles = candidates.len();
+        if candidates.is_empty() {
+            return;
+        }
+
+        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let limit = ((candidates.len() as f32) * 0.6).ceil() as usize;
+
+        for (bx, by, score) in candidates.into_iter().take(limit) {
+            let chance = self.text * (0.25 + score.min(1.0) * 0.75);
+            if self.rand_f32() > chance {
+                continue;
+            }
+            self.smudge_tile(bx * block, by * block, block, score);
+        }
+    }
+
+    fn smudge_tile(&mut self, x0: usize, y0: usize, block: usize, score: f32) {
+        let w = self.w;
+        let h = self.h;
+        let x1 = (x0 + block).min(w);
+        let y1 = (y0 + block).min(h);
+        let tw = x1 - x0;
+        let th = y1 - y0;
+        if tw < 12 || th < 12 {
+            return;
+        }
+
+        let pw = ((tw as f32) * (0.45 + 0.35 * self.rand_f32())) as usize;
+        let ph = ((th as f32) * (0.35 + 0.35 * self.rand_f32())) as usize;
+        let pw = pw.clamp(8, tw);
+        let ph = ph.clamp(8, th);
+        if tw == pw || th == ph {
+            return;
+        }
+
+        let sx = x0 + (self.rand_f32() * (tw - pw) as f32) as usize;
+        let sy = y0 + (self.rand_f32() * (th - ph) as f32) as usize;
+
+        let mut dx = ((self.rand_f32() * 2.0 - 1.0) * tw as f32 * 0.55) as isize;
+        if dx.abs() < 3 {
+            dx = if self.rand_f32() < 0.5 { -4 } else { 4 };
+        }
+        let dy = ((self.rand_f32() * 2.0 - 1.0) * th as f32 * 0.12) as isize;
+
+        let feather = ((pw.min(ph) as f32) * 0.22).clamp(2.0, 7.0);
+        let strength = 0.55 + 0.4 * score.min(1.0);
+
+        let Sim {
+            feedback, blurred, ..
+        } = self;
+
+        for (ghost, alpha_scale) in [(0isize, 1.0f32), (dx / 2, 0.35)] {
+            let tx = (sx as isize + dx + ghost).clamp(0, w as isize - pw as isize) as usize;
+            let ty = (sy as isize + dy).clamp(0, h as isize - ph as isize) as usize;
+
+            for v in 0..ph {
+                for u in 0..pw {
+                    let edge = u.min(pw - 1 - u).min(v).min(ph - 1 - v) as f32;
+                    let t = (edge / feather).min(1.0);
+                    let mask = t * t * (3.0 - 2.0 * t);
+                    let blend = (mask * strength * alpha_scale).clamp(0.0, 1.0);
+                    if blend <= 0.01 {
+                        continue;
+                    }
+
+                    let si = ((sy + v) * w + (sx + u)) * 4;
+                    let di = ((ty + v) * w + (tx + u)) * 4;
+
+                    for c in 0..3 {
+                        feedback[di + c] = (feedback[di + c] as f32 * (1.0 - blend)
+                            + blurred[si + c] as f32 * blend)
+                            as u8;
+                    }
+                    feedback[di + 3] = 255;
+                }
+            }
+        }
     }
 }
 
@@ -300,6 +420,49 @@ fn tile_age(ages: &[f32], w: usize, h: usize, x: usize, y: usize) -> f32 {
     let tx = (x * TILE_COLS / w).min(TILE_COLS - 1);
     let ty = (y * TILE_ROWS / h).min(TILE_ROWS - 1);
     ages[ty * TILE_COLS + tx]
+}
+
+fn text_score(frame: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f32 {
+    let mut min = 255i32;
+    let mut max = 0i32;
+    let mut edges = 0u32;
+    let mut samples = 0u32;
+    let step = 2;
+
+    let mut y = y0;
+    while y + step < y1 {
+        let mut x = x0;
+        while x + step < x1 {
+            let l = luma_at(frame, w, x, y);
+            min = min.min(l);
+            max = max.max(l);
+
+            let lx = luma_at(frame, w, x + step, y);
+            let ly = luma_at(frame, w, x, y + step);
+            if (l - lx).abs() > 18 || (l - ly).abs() > 18 {
+                edges += 1;
+            }
+            samples += 1;
+            x += step;
+        }
+        y += step;
+    }
+
+    if samples == 0 {
+        return 0.0;
+    }
+
+    let edge_ratio = edges as f32 / samples as f32;
+    let contrast = (max - min) as f32 / 255.0;
+
+    // Glyphs have a lot of edges packed into a small area and strong contrast.
+    // Flat walls and broad gradients score near zero.
+    ((edge_ratio - 0.05) / 0.20).clamp(0.0, 1.0) * ((contrast - 0.10) / 0.55).clamp(0.0, 1.0)
+}
+
+fn luma_at(buf: &[u8], w: usize, x: usize, y: usize) -> i32 {
+    let i = (y * w + x) * 4;
+    (buf[i] as i32 * 77 + buf[i + 1] as i32 * 150 + buf[i + 2] as i32 * 29) >> 8
 }
 
 fn hash2(x: u32, y: u32, seed: u64) -> u32 {
@@ -509,6 +672,38 @@ mod tests {
             (80..=180).contains(&avg),
             "feedback should blend halfway toward white, got {avg}"
         );
+    }
+
+    #[test]
+    fn text_score_finds_busy_texture_not_flat_walls() {
+        let (w, h) = (64, 64);
+
+        let mut flat = vec![120u8; w * h * 4];
+        for px in flat.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        let mut checker = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 {
+                    20
+                } else {
+                    230
+                };
+                checker[i] = v;
+                checker[i + 1] = v;
+                checker[i + 2] = v;
+                checker[i + 3] = 255;
+            }
+        }
+
+        let flat_score = text_score(&flat, w, 0, 0, w, h);
+        let checker_score = text_score(&checker, w, 0, 0, w, h);
+
+        assert!(flat_score < 0.05, "flat wall scored {flat_score}");
+        assert!(checker_score > 0.3, "busy texture scored {checker_score}");
     }
 
     #[test]

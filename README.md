@@ -21,6 +21,8 @@ cargo run --release -- /path/to/video.mp4
 - Forgets on a timer you choose (0.25s to 30s).
 - Warps pixels, shifts colour channels, blurs, and collapses the palette each
   tick. Different tiles of the screen age at different rates.
+- Finds text-like patches using edge density and contrast (no OCR, no AI) and
+  copies them sideways with feathered, blurred edges.
 - Keeps a little of the live video in the memory, so it never fully dies.
 - Click the timeline to seek; memory resets and rebuilds from there.
 
