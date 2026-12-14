@@ -56,7 +56,7 @@ impl Drop for Audio {
     }
 }
 
-fn filter_chain(rot: f32) -> String {
+pub fn filter_chain(rot: f32) -> String {
     let rot = rot.clamp(0.0, 1.0);
     if rot <= 0.01 {
         return "anull".to_owned();

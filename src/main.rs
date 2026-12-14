@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod decode;
+mod export;
 mod sim;
 
 use std::path::PathBuf;

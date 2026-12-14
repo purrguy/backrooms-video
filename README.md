@@ -29,6 +29,8 @@ cargo run --release -- /path/to/video.mp4
   colours in the same arrangement and copies/doubles them), and `chaos`.
 - **Sound rot:** lowpass, bit reduction, vibrato and echo. The audio restarts
   and gets re-damaged on every forget tick.
+- **Export:** renders the effect offline from 0:00 at preview resolution
+  (960px) and encodes H.264 + AAC MP4, with the same audio rot.
 - Keeps a little of the live video in the memory, so it never fully dies.
 - Click the timeline to seek; memory resets and rebuilds from there.
 
@@ -44,6 +46,7 @@ cargo run --release -- /path/to/video.mp4
 | click timeline | seek |
 | mode buttons | rot / faces / objects / chaos |
 | sliders | tune decay, regions, text and sound |
+| **export** / **export mp4** | save a processed MP4 |
 
 Video files only (`mp4`, `mkv`, `mov`, `webm`, `avi`, `m4v`). For music and
 other media, use a normal player like VLC.
@@ -84,6 +87,9 @@ ffmpeg ──raw RGBA frames──► decode thread ──► Sim
   video dependencies, so it can be tested and reused for export later.
 - `src/audio.rs` runs a filtered `ffplay` next to the video. It is restarted on
   ticks and seeks so the sound decays with the picture.
+- `src/export.rs` decodes the source as fast as possible, runs the same `Sim`
+  over every frame, and pipes raw RGBA into a second ffmpeg that encodes
+  H.264 + AAC.
 - `src/app.rs` is the egui UI, playback clock and file handling.
 
 The effect is intentionally CPU-side for now: 960 px wide, tuned for 30 fps on
@@ -101,14 +107,15 @@ port.
 
 - [x] audio, and audio decay (lowpass / bitcrush / wobble)
 - [x] face/object modes using colour and symmetry matching
-- [ ] deterministic export to MP4
+- [x] deterministic MP4 export
 - [ ] custom event timestamps, not just regular ticks
 - [ ] GPU shader pass (`wgpu` or `glow`) for 1080p+ preview
 - [ ] frame-accurate seeking (current seek is fast/approximate)
 - [ ] project save/load with presets
 
 The audio is deliberately approximate: it restarts on ticks and seeks, so it
-is not sample-accurate to the video.
+is not sample-accurate to the video. Export is fixed at the 960px preview
+resolution.
 
 ## License
 

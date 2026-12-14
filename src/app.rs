@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::Instant;
 
 use eframe::egui;
@@ -10,6 +14,7 @@ use egui::{
 
 use crate::audio::Audio;
 use crate::decode::{self, Decoder, VideoInfo};
+use crate::export::{self, ExportMsg};
 use crate::sim::{Mode, Sim};
 
 const BG: Color32 = Color32::from_rgb(9, 9, 12);
@@ -121,6 +126,12 @@ pub struct App {
     audio_started: bool,
     audio_tick: u64,
 
+    export_rx: Option<Receiver<ExportMsg>>,
+    export_cancel: Option<Arc<AtomicBool>>,
+    export_progress: Option<(u64, u64)>,
+    export_notice: Option<String>,
+    export_failed: bool,
+
     active_preset: Option<usize>,
     tick_secs: f64,
     decay: f32,
@@ -218,6 +229,11 @@ impl App {
             audio: Audio::new(),
             audio_started: false,
             audio_tick: 0,
+            export_rx: None,
+            export_cancel: None,
+            export_progress: None,
+            export_notice: None,
+            export_failed: false,
             active_preset: Some(0),
             tick_secs: 5.0,
             decay: 0.35,
@@ -241,6 +257,7 @@ impl App {
         self.audio.stop();
         self.audio_started = false;
         self.audio_tick = 0;
+        self.export_notice = None;
 
         let loaded = decode::probe(&path).and_then(|info| {
             let (w, h) = decode::preview_size(info.width, info.height);
@@ -342,6 +359,123 @@ impl App {
         };
         self.audio.play(&path, sim.time, self.audio_rot);
         self.audio_started = true;
+    }
+
+    fn start_export(&mut self) {
+        if self.export_rx.is_some() {
+            return;
+        }
+
+        let (Some(source), Some(info)) = (self.path.clone(), self.video.clone()) else {
+            return;
+        };
+        let Some(current) = self.sim.as_ref() else {
+            return;
+        };
+
+        let (w, h) = (current.w, current.h);
+        let Some(output) = pick_export_path(&source) else {
+            return;
+        };
+
+        let fps = info.fps.max(1.0);
+        let total_frames = if self.duration > 0.0 {
+            (self.duration * fps).round() as u64
+        } else {
+            0
+        };
+
+        let mut sim = Sim::new(w, h, 0xBADC_0DE5_1234_5678);
+        sim.tick_secs = self.tick_secs;
+        sim.decay = self.decay;
+        sim.memory = self.memory;
+        sim.blur = self.blur;
+        sim.colors = self.colors;
+        sim.warp = self.warp;
+        sim.text = self.text;
+        sim.regions = self.regions;
+        sim.mode = self.mode;
+        sim.reset(0.0);
+
+        let has_audio = export::has_audio(&source);
+        let options = export::Options {
+            source,
+            output: output.clone(),
+            width: w,
+            height: h,
+            fps,
+            total_frames,
+            audio_rot: self.audio_rot,
+            has_audio,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        thread::spawn(move || export::run(options, sim, tx, thread_cancel));
+
+        self.export_rx = Some(rx);
+        self.export_cancel = Some(cancel);
+        self.export_progress = Some((0, total_frames));
+        self.export_notice = None;
+        self.export_failed = false;
+        self.playing = false;
+        self.audio.stop();
+        self.audio_started = false;
+    }
+
+    fn cancel_export(&mut self) {
+        if let Some(cancel) = &self.export_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn poll_export(&mut self) {
+        let mut finished: Option<Result<PathBuf, String>> = None;
+
+        if let Some(rx) = &self.export_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ExportMsg::Progress { frame, total }) => {
+                        self.export_progress = Some((frame, total));
+                    }
+                    Ok(ExportMsg::Done(path)) => {
+                        finished = Some(Ok(path));
+                        break;
+                    }
+                    Ok(ExportMsg::Failed(error)) => {
+                        finished = Some(Err(error));
+                        break;
+                    }
+                    Ok(ExportMsg::Cancelled) => {
+                        finished = Some(Err("export cancelled".to_owned()));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = Some(Err("export thread stopped".to_owned()));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(result) = finished {
+            self.export_rx = None;
+            self.export_cancel = None;
+            self.export_progress = None;
+
+            match result {
+                Ok(path) => {
+                    self.export_notice = Some(format!("saved {}", path.display()));
+                    self.export_failed = false;
+                }
+                Err(error) => {
+                    self.export_notice = Some(error);
+                    self.export_failed = true;
+                }
+            }
+        }
     }
 
     fn apply_preset(&mut self, index: usize) {
@@ -711,6 +845,34 @@ impl App {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some((frame, total)) = self.export_progress {
+                    let percent = if total > 0 {
+                        (frame as f32 / total as f32 * 100.0).min(100.0) as u32
+                    } else {
+                        0
+                    };
+                    ui.label(
+                        RichText::new(format!("EXPORTING {percent}%"))
+                            .size(8.5)
+                            .monospace()
+                            .color(ACCENT),
+                    );
+                    ui.add_space(8.0);
+                } else if self.sim.is_some() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("export").size(9.0).color(ACCENT))
+                                .fill(ACCENT_SOFT)
+                                .stroke(Stroke::new(1.0, ACCENT_LINE))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        self.start_export();
+                    }
+                    ui.add_space(6.0);
+                }
+
                 if ui
                     .add(
                         egui::Button::new(RichText::new("open video").size(9.0).color(ACCENT))
@@ -946,6 +1108,57 @@ impl App {
                     *action = Some(Action::Restart);
                 }
 
+                ui.add_space(10.0);
+
+                if let Some((frame, total)) = self.export_progress {
+                    let progress = if total > 0 {
+                        (frame as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let label = if total > 0 {
+                        format!("exporting {:.0}%", progress * 100.0)
+                    } else {
+                        format!("exporting frame {frame}")
+                    };
+                    ui.add(egui::ProgressBar::new(progress).text(label));
+
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 26.0],
+                            egui::Button::new("cancel export")
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0, LINE))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        self.cancel_export();
+                    }
+                } else if self.sim.is_some() {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 32.0],
+                            egui::Button::new("export mp4")
+                                .fill(ACCENT_SOFT)
+                                .stroke(Stroke::new(1.0, ACCENT_LINE))
+                                .corner_radius(CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        self.start_export();
+                    }
+                }
+
+                if let Some(notice) = &self.export_notice {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(notice)
+                            .size(8.5)
+                            .color(if self.export_failed { DANGER } else { GREEN }),
+                    );
+                }
+
                 ui.add_space(16.0);
                 ui.label(
                     RichText::new("space  play / pause\n← →    seek 5s\ndrop   open a video")
@@ -1157,6 +1370,42 @@ impl App {
             draw_error_banner(painter, stage, error);
         }
 
+        if let Some((frame, total)) = self.export_progress {
+            let progress = if total > 0 {
+                (frame as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rect = Rect::from_center_size(
+                egui::pos2(stage.center().x, stage.bottom() - 48.0),
+                egui::vec2(340.0, 26.0),
+            );
+            painter.rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(215));
+            painter.rect_filled(
+                Rect::from_min_size(
+                    rect.min + egui::vec2(3.0, 3.0),
+                    egui::vec2((rect.width() - 6.0) * progress, rect.height() - 6.0),
+                ),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(195, 169, 255, 80),
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                if total > 0 {
+                    format!("exporting {:.0}% · {} / {}", progress * 100.0, frame, total)
+                } else {
+                    format!("exporting frame {frame}")
+                },
+                FontId::monospace(8.5),
+                Color32::from_rgb(225, 220, 240),
+            );
+        }
+
+        if let Some(notice) = &self.export_notice {
+            draw_notice_banner(painter, stage, notice, self.export_failed);
+        }
+
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
             painter.rect_filled(
                 stage,
@@ -1201,6 +1450,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let mut action = None;
 
+        self.poll_export();
         self.handle_input(&ctx);
         self.advance(&ctx);
 
@@ -1296,6 +1546,104 @@ fn draw_error_banner(painter: &egui::Painter, stage: Rect, error: &str) {
         FontId::monospace(8.0),
         DANGER,
     );
+}
+
+fn draw_notice_banner(painter: &egui::Painter, stage: Rect, text: &str, failed: bool) {
+    let message: String = text.chars().take(90).collect();
+    let color = if failed { DANGER } else { GREEN };
+    let background = if failed {
+        Color32::from_rgba_unmultiplied(48, 16, 22, 235)
+    } else {
+        Color32::from_rgba_unmultiplied(16, 38, 24, 235)
+    };
+    let width = (message.chars().count() as f32 * 5.2 + 28.0).min(stage.width() - 24.0);
+    let rect = Rect::from_center_size(
+        egui::pos2(stage.center().x, stage.top() + 68.0),
+        egui::vec2(width, 24.0),
+    );
+
+    painter.rect_filled(rect, CornerRadius::same(7), background);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(140, 220, 160, 90)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        message,
+        FontId::monospace(8.0),
+        color,
+    );
+}
+
+fn pick_export_path(source: &PathBuf) -> Option<PathBuf> {
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "video".to_owned());
+    let directory = source
+        .parent()
+        .filter(|parent| parent.is_dir())
+        .map(|parent| parent.to_path_buf())
+        .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let default = directory.join(format!("{stem}.forgotten.mp4"));
+    let default_text = default.display().to_string();
+
+    if let Ok(output) = Command::new("kdialog")
+        .args([
+            "--title",
+            "Export video",
+            "--getsavefilename",
+            &default_text,
+            "MP4 video (*.mp4)",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(force_mp4(PathBuf::from(path)));
+            }
+        }
+        return None;
+    }
+
+    let filename = format!("--filename={default_text}");
+    if let Ok(output) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            "--title=Export video",
+            &filename,
+            "--file-filter=MP4 video | *.mp4",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(force_mp4(PathBuf::from(path)));
+            }
+        }
+    }
+
+    None
+}
+
+fn force_mp4(mut path: PathBuf) -> PathBuf {
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case("mp4"))
+        != Some(true)
+    {
+        path.set_extension("mp4");
+    }
+    path
 }
 
 fn pick_video_path() -> Option<PathBuf> {
