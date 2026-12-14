@@ -8,6 +8,14 @@
 pub const TILE_COLS: usize = 16;
 pub const TILE_ROWS: usize = 9;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Decay,
+    Faces,
+    Objects,
+    Chaos,
+}
+
 /// Ordered dithering pattern, used when the palette collapses.
 const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
@@ -32,8 +40,14 @@ pub struct Sim {
     pub warp: f32,
     /// How aggressively text-like regions are smudged, 0..1.
     pub text: f32,
+    /// How aggressively face/object-like regions are found and doubled, 0..1.
+    pub regions: f32,
     /// Number of text-like tiles the last tick thought it saw.
     pub text_tiles: usize,
+    pub face_tiles: usize,
+    pub object_tiles: usize,
+    pub mode: Mode,
+    pub tick_count: u64,
 
     feedback: Vec<u8>,
     frame: Vec<u8>,
@@ -72,7 +86,12 @@ impl Sim {
             colors: 10.0,
             warp: 0.7,
             text: 0.6,
+            regions: 0.7,
             text_tiles: 0,
+            face_tiles: 0,
+            object_tiles: 0,
+            mode: Mode::Decay,
+            tick_count: 0,
             feedback,
             frame: vec![0u8; len],
             warped: vec![0u8; len],
@@ -127,6 +146,9 @@ impl Sim {
         self.dirty = true;
         self.damage_clock = 0;
         self.text_tiles = 0;
+        self.face_tiles = 0;
+        self.object_tiles = 0;
+        self.tick_count = 0;
         self.ages = [0.0; TILE_COLS * TILE_ROWS];
         self.rng = (self.seed ^ time.to_bits()) | 1;
         self.next_tick = next_tick_after(time, self.tick_secs);
@@ -145,6 +167,9 @@ impl Sim {
         self.next_tick = next_tick_after(self.time, self.tick_secs);
         self.damage_clock = 0;
         self.text_tiles = 0;
+        self.face_tiles = 0;
+        self.object_tiles = 0;
+        self.tick_count = 0;
         self.dirty = true;
     }
 
@@ -290,6 +315,18 @@ impl Sim {
         quantize_pass(warped, blurred, feedback, w, h, ages, seed, decay, colors);
 
         self.smudge_text();
+
+        match self.mode {
+            Mode::Decay => {}
+            Mode::Faces => self.distort_faces(),
+            Mode::Objects => self.duplicate_objects(),
+            Mode::Chaos => {
+                self.distort_faces();
+                self.duplicate_objects();
+            }
+        }
+
+        self.tick_count += 1;
         self.dirty = true;
     }
 
@@ -403,6 +440,310 @@ impl Sim {
             }
         }
     }
+
+    /// Look for vertically symmetric, detailed patches. Faces are the most
+    /// common thing that fits, but a symmetric window or bottle will do.
+    fn distort_faces(&mut self) {
+        self.face_tiles = 0;
+        if self.regions <= 0.001 || !self.has_frame {
+            return;
+        }
+
+        let w = self.w;
+        let h = self.h;
+        let block = 96;
+        let cols = w.div_ceil(block);
+        let rows = h.div_ceil(block);
+        let mut faces: Vec<(usize, usize, usize, usize, f32)> = Vec::new();
+
+        for by in 0..rows {
+            for bx in 0..cols {
+                let x0 = bx * block;
+                let y0 = by * block;
+                let x1 = (x0 + block).min(w);
+                let y1 = (y0 + block).min(h);
+                if x1 - x0 < 64 || y1 - y0 < 64 {
+                    continue;
+                }
+
+                let score = face_score(&self.frame, w, x0, y0, x1, y1);
+                if score > 0.10 {
+                    faces.push((x0, y0, x1, y1, score));
+                }
+            }
+        }
+
+        self.face_tiles = faces.len();
+        faces.sort_by(|a, b| b.4.total_cmp(&a.4));
+
+        for (x0, y0, x1, y1, score) in faces.into_iter().take(3) {
+            let chance = self.regions * (0.3 + score.min(1.0) * 0.7);
+            if self.rand_f32() > chance {
+                continue;
+            }
+            self.distort_face(x0, y0, x1, y1, score);
+        }
+    }
+
+    fn distort_face(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, score: f32) {
+        let w = self.w;
+        let h = self.h;
+        let fw = x1 - x0;
+        let fh = y1 - y0;
+
+        let eye_y = y0 + fh * 24 / 100;
+        let eye_h = (fh * 20 / 100).max(6).min(h.saturating_sub(eye_y));
+        let eye_w = (fw * 22 / 100).max(6);
+        let left_eye = x0 + fw * 16 / 100;
+        let right_eye = x0 + fw * 62 / 100;
+
+        let mouth_y = y0 + fh * 62 / 100;
+        let mouth_h = (fh * 18 / 100).max(6).min(h.saturating_sub(mouth_y));
+        let mouth_w = (fw * 32 / 100).max(8);
+        let mouth_x = x0 + fw * 34 / 100;
+
+        let mirror_eyes = self.rand_f32() < 0.5;
+        let ghost = self.rand_f32() < 0.4;
+        let ghost_side = if self.rand_f32() < 0.5 { -1isize } else { 1 };
+        let mouth_side = if self.rand_f32() < 0.5 { -1isize } else { 1 };
+        let strength = 0.3 + 0.4 * score.min(1.0);
+        let feather = ((fw.min(fh) as f32) * 0.035).clamp(3.0, 7.0);
+
+        let Sim {
+            feedback, blurred, ..
+        } = self;
+
+        // Double the eyes: copy each eye patch to the other side, mirrored.
+        blit(
+            blurred,
+            feedback,
+            w,
+            h,
+            left_eye,
+            eye_y,
+            eye_w,
+            eye_h,
+            right_eye as isize,
+            eye_y as isize - 2,
+            eye_w,
+            eye_h,
+            !mirror_eyes,
+            strength,
+            feather,
+        );
+        blit(
+            blurred,
+            feedback,
+            w,
+            h,
+            right_eye,
+            eye_y,
+            eye_w,
+            eye_h,
+            left_eye as isize,
+            eye_y as isize + 2,
+            eye_w,
+            eye_h,
+            mirror_eyes,
+            strength * 0.9,
+            feather,
+        );
+
+        // Double the mouth, dropped lower and slightly sideways.
+        let mouth_dx = mouth_x as isize + mouth_side * (fw / 10) as isize;
+        blit(
+            blurred,
+            feedback,
+            w,
+            h,
+            mouth_x,
+            mouth_y,
+            mouth_w,
+            mouth_h,
+            mouth_dx,
+            (mouth_y + fh * 14 / 100) as isize,
+            mouth_w,
+            mouth_h,
+            false,
+            strength * 0.8,
+            feather,
+        );
+
+        // Squash/stretch the whole face.
+        let dw = ((fw as f32) * 0.9) as usize;
+        let dh = ((fh as f32) * 1.06) as usize;
+        let dx = x0 as isize + ((fw - dw) / 2) as isize;
+        let dy = y0 as isize - (fh / 20) as isize;
+        blit(
+            blurred,
+            feedback,
+            w,
+            h,
+            x0,
+            y0,
+            fw,
+            fh,
+            dx,
+            dy,
+            dw,
+            dh,
+            false,
+            0.32,
+            feather * 1.4,
+        );
+
+        // A half-there copy of the face, offset sideways.
+        if ghost {
+            let gw = (fw / 2).max(8);
+            let gx = x0 as isize + ghost_side * (fw as isize / 2);
+            blit(
+                blurred,
+                feedback,
+                w,
+                h,
+                x0,
+                y0,
+                gw,
+                fh,
+                gx,
+                y0 as isize,
+                gw,
+                fh,
+                true,
+                0.18,
+                feather,
+            );
+        }
+    }
+
+    /// Find two patches with the same colours in the same arrangement, then
+    /// copy one over the other (or double it next to itself).
+    fn duplicate_objects(&mut self) {
+        self.object_tiles = 0;
+        if self.regions <= 0.001 || !self.has_frame {
+            return;
+        }
+
+        let w = self.w;
+        let h = self.h;
+        let cell = 32;
+        let cols = w / cell;
+        let rows = h / cell;
+        let mut cells: Vec<(usize, usize, [f32; 27], f32)> = Vec::new();
+
+        for cy in 0..rows {
+            for cx in 0..cols {
+                let x0 = cx * cell;
+                let y0 = cy * cell;
+                let x1 = x0 + cell;
+                let y1 = y0 + cell;
+
+                let mut sig = [0.0f32; 27];
+                for gy in 0..3 {
+                    for gx in 0..3 {
+                        let sx0 = x0 + cell * gx / 3;
+                        let sx1 = x0 + cell * (gx + 1) / 3;
+                        let sy0 = y0 + cell * gy / 3;
+                        let sy1 = y0 + cell * (gy + 1) / 3;
+                        let color = average_color(&self.frame, w, sx0, sy0, sx1, sy1);
+                        let k = (gy * 3 + gx) * 3;
+                        sig[k..k + 3].copy_from_slice(&color);
+                    }
+                }
+
+                let detail = detail_score(&self.frame, w, x0, y0, x1, y1)
+                    .max(text_score(&self.frame, w, x0, y0, x1, y1) * 0.7);
+                if detail > 0.12 {
+                    cells.push((x0, y0, sig, detail));
+                }
+            }
+        }
+
+        if cells.len() < 2 {
+            return;
+        }
+
+        let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
+        for i in 0..cells.len() {
+            for j in (i + 1)..cells.len() {
+                let (xi, yi, sig_i, detail_i) = &cells[i];
+                let (xj, yj, sig_j, detail_j) = &cells[j];
+
+                let dx = *xi as isize - *xj as isize;
+                let dy = *yi as isize - *yj as isize;
+                let dist2 = dx * dx + dy * dy;
+                if dist2 < 48 * 48 || dist2 > 320 * 320 {
+                    continue;
+                }
+
+                let mut diff = 0.0f32;
+                for k in 0..27 {
+                    diff += (sig_i[k] - sig_j[k]).abs();
+                }
+                let distance = diff / 27.0;
+
+                if distance < 0.055 {
+                    let score = (0.055 - distance) / 0.055 * ((detail_i + detail_j) * 0.5).min(1.0);
+                    pairs.push((score, i, j));
+                }
+            }
+        }
+
+        self.object_tiles = pairs.len();
+        if pairs.is_empty() {
+            return;
+        }
+
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        for (score, i, j) in pairs.into_iter().take(4) {
+            if self.rand_f32() > self.regions * (0.4 + score.min(1.0) * 0.6) {
+                continue;
+            }
+
+            let (x, y, _, _) = cells[i];
+            let (mx, my, _, _) = cells[j];
+            let sw = 64.min(w);
+            let sh = 64.min(h);
+            let sx = (x + cell / 2).saturating_sub(sw / 2).min(w - sw);
+            let sy = (y + cell / 2).saturating_sub(sh / 2).min(h - sh);
+
+            let use_match = self.rand_f32() < 0.55;
+            let mirror = self.rand_f32() < 0.5;
+            let jitter_x = ((self.rand_f32() * 2.0 - 1.0) * 10.0) as isize;
+            let jitter_y = ((self.rand_f32() * 2.0 - 1.0) * 10.0) as isize;
+
+            let dx = if use_match {
+                (mx + cell / 2) as isize - (sw / 2) as isize + jitter_x
+            } else {
+                sx as isize + sw as isize + 16 + jitter_x
+            };
+            let dy = if use_match {
+                (my + cell / 2) as isize - (sh / 2) as isize + jitter_y
+            } else {
+                sy as isize + jitter_y
+            };
+
+            let alpha = if use_match { 0.45 } else { 0.32 };
+            blit(
+                &self.blurred,
+                &mut self.feedback,
+                w,
+                h,
+                sx,
+                sy,
+                sw,
+                sh,
+                dx,
+                dy,
+                sw,
+                sh,
+                mirror,
+                alpha,
+                6.0,
+            );
+        }
+    }
 }
 
 fn next_tick_after(time: f64, secs: f64) -> f64 {
@@ -463,6 +804,171 @@ fn text_score(frame: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize
 fn luma_at(buf: &[u8], w: usize, x: usize, y: usize) -> i32 {
     let i = (y * w + x) * 4;
     (buf[i] as i32 * 77 + buf[i + 1] as i32 * 150 + buf[i + 2] as i32 * 29) >> 8
+}
+
+fn average_color(frame: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> [f32; 3] {
+    let mut sum = [0u32; 3];
+    let mut count = 0u32;
+    let step = 4;
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let i = (y * w + x) * 4;
+            sum[0] += frame[i] as u32;
+            sum[1] += frame[i + 1] as u32;
+            sum[2] += frame[i + 2] as u32;
+            count += 1;
+            x += step;
+        }
+        y += step;
+    }
+
+    if count == 0 {
+        return [0.5, 0.5, 0.5];
+    }
+
+    let scale = 1.0 / (count as f32 * 255.0);
+    [
+        sum[0] as f32 * scale,
+        sum[1] as f32 * scale,
+        sum[2] as f32 * scale,
+    ]
+}
+
+fn detail_score(frame: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f32 {
+    let mut sum = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    let mut count = 0.0f32;
+    let step = 2;
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let luma = luma_at(frame, w, x, y) as f32 / 255.0;
+            sum += luma;
+            sum_sq += luma * luma;
+            count += 1.0;
+            x += step;
+        }
+        y += step;
+    }
+
+    if count == 0.0 {
+        return 0.0;
+    }
+
+    let mean = sum / count;
+    let variance = (sum_sq / count - mean * mean).max(0.0);
+    (variance.sqrt() * 5.0).clamp(0.0, 1.0)
+}
+
+fn face_score(frame: &[u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f32 {
+    let mut signature = [[0f32; 3]; 16];
+
+    for gy in 0..4 {
+        for gx in 0..4 {
+            let sx0 = x0 + (x1 - x0) * gx / 4;
+            let sx1 = x0 + (x1 - x0) * (gx + 1) / 4;
+            let sy0 = y0 + (y1 - y0) * gy / 4;
+            let sy1 = y0 + (y1 - y0) * (gy + 1) / 4;
+            signature[gy * 4 + gx] = average_color(frame, w, sx0, sy0, sx1, sy1);
+        }
+    }
+
+    let mut diff = 0.0f32;
+    let mut count = 0.0f32;
+    for gy in 0..4 {
+        for gx in 0..2 {
+            let a = signature[gy * 4 + gx];
+            let b = signature[gy * 4 + (3 - gx)];
+            for c in 0..3 {
+                diff += (a[c] - b[c]).abs();
+                count += 1.0;
+            }
+        }
+    }
+
+    let symmetry = (1.0 - diff / count).clamp(0.0, 1.0);
+    let detail =
+        text_score(frame, w, x0, y0, x1, y1).max(detail_score(frame, w, x0, y0, x1, y1) * 0.8);
+    let symmetry_score = ((symmetry - 0.58) / 0.35).clamp(0.0, 1.0);
+
+    symmetry_score * (detail * 3.0).clamp(0.0, 1.0)
+}
+
+/// Copy a transformed, feathered patch from `src` into `dst`.
+#[allow(clippy::too_many_arguments)]
+fn blit(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+    sw: usize,
+    sh: usize,
+    dx: isize,
+    dy: isize,
+    dw: usize,
+    dh: usize,
+    mirror: bool,
+    alpha: f32,
+    feather: f32,
+) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+
+    let sw = sw.min(w.saturating_sub(sx));
+    let sh = sh.min(h.saturating_sub(sy));
+    if sw == 0 || sh == 0 {
+        return;
+    }
+
+    for v in 0..dh {
+        let py = dy + v as isize;
+        if py < 0 || py >= h as isize {
+            continue;
+        }
+
+        for u in 0..dw {
+            let px = dx + u as isize;
+            if px < 0 || px >= w as isize {
+                continue;
+            }
+
+            let mut su = (u * sw / dw).min(sw - 1);
+            if mirror {
+                su = sw - 1 - su;
+            }
+            let sv = (v * sh / dh).min(sh - 1);
+
+            let si = ((sy + sv) * w + (sx + su)) * 4;
+            let di = (py as usize * w + px as usize) * 4;
+
+            let edge = u.min(dw - 1 - u).min(v).min(dh - 1 - v) as f32;
+            let mask = if feather > 0.0 {
+                let t = (edge / feather).min(1.0);
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                1.0
+            };
+
+            let blend = (alpha * mask).clamp(0.0, 1.0);
+            if blend <= 0.01 {
+                continue;
+            }
+
+            for c in 0..3 {
+                dst[di + c] =
+                    (dst[di + c] as f32 * (1.0 - blend) + src[si + c] as f32 * blend) as u8;
+            }
+            dst[di + 3] = 255;
+        }
+    }
 }
 
 fn hash2(x: u32, y: u32, seed: u64) -> u32 {
@@ -704,6 +1210,39 @@ mod tests {
 
         assert!(flat_score < 0.05, "flat wall scored {flat_score}");
         assert!(checker_score > 0.3, "busy texture scored {checker_score}");
+    }
+
+    #[test]
+    fn face_score_likes_symmetric_faces() {
+        let (w, h) = (96, 96);
+
+        let mut flat = vec![0u8; w * h * 4];
+        for px in flat.chunks_exact_mut(4) {
+            px.copy_from_slice(&[180, 150, 120, 255]);
+        }
+
+        let mut face = flat.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let eye = (24..36).contains(&x) || (60..72).contains(&x);
+                let mouth = (40..56).contains(&x) && (66..72).contains(&y);
+                if eye && (34..44).contains(&y) {
+                    face[i..i + 3].copy_from_slice(&[20, 16, 12]);
+                } else if mouth {
+                    face[i..i + 3].copy_from_slice(&[90, 28, 24]);
+                }
+            }
+        }
+
+        let flat_score = face_score(&flat, w, 0, 0, w, h);
+        let face_like_score = face_score(&face, w, 0, 0, w, h);
+
+        assert!(flat_score < 0.05, "flat patch scored {flat_score}");
+        assert!(
+            face_like_score > 0.10,
+            "symmetric face scored {face_like_score}"
+        );
     }
 
     #[test]

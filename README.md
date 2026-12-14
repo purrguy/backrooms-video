@@ -24,6 +24,11 @@ cargo run --release -- /path/to/video.mp4
   tick. Different tiles of the screen age at different rates.
 - Finds text-like patches using edge density and contrast (no OCR, no AI) and
   copies them sideways with feathered, blurred edges.
+- **Modes:** `rot` (text smudge), `faces` (finds vertically symmetric, detailed
+  patches and doubles eyes/mouths), `objects` (finds patches with the same
+  colours in the same arrangement and copies/doubles them), and `chaos`.
+- **Sound rot:** lowpass, bit reduction, vibrato and echo. The audio restarts
+  and gets re-damaged on every forget tick.
 - Keeps a little of the live video in the memory, so it never fully dies.
 - Click the timeline to seek; memory resets and rebuilds from there.
 
@@ -37,7 +42,8 @@ cargo run --release -- /path/to/video.mp4
 | drop a file | open it |
 | click the empty stage | native file picker |
 | click timeline | seek |
-| sliders | tune the decay |
+| mode buttons | rot / faces / objects / chaos |
+| sliders | tune decay, regions, text and sound |
 
 Video files only (`mp4`, `mkv`, `mov`, `webm`, `avi`, `m4v`). For music and
 other media, use a normal player like VLC.
@@ -76,6 +82,8 @@ ffmpeg ──raw RGBA frames──► decode thread ──► Sim
 - `src/decode.rs` probes the video and streams raw RGBA frames from `ffmpeg`.
 - `src/sim.rs` owns the feedback buffer and all decay math. It has no UI or
   video dependencies, so it can be tested and reused for export later.
+- `src/audio.rs` runs a filtered `ffplay` next to the video. It is restarted on
+  ticks and seeks so the sound decays with the picture.
 - `src/app.rs` is the egui UI, playback clock and file handling.
 
 The effect is intentionally CPU-side for now: 960 px wide, tuned for 30 fps on
@@ -85,18 +93,22 @@ port.
 ## Size
 
 - Source: under 200 KB.
-- Built binary: roughly 25–45 MB.
+- Built binary: roughly 8 MB.
 - Build cache (`target/`): a few GB, ignored by git, `cargo clean` reclaims it.
 - Models: none.
 
 ## Limitations / next
 
-- [ ] audio, and audio decay (lowpass / bitcrush / dropouts)
+- [x] audio, and audio decay (lowpass / bitcrush / wobble)
+- [x] face/object modes using colour and symmetry matching
 - [ ] deterministic export to MP4
 - [ ] custom event timestamps, not just regular ticks
 - [ ] GPU shader pass (`wgpu` or `glow`) for 1080p+ preview
 - [ ] frame-accurate seeking (current seek is fast/approximate)
 - [ ] project save/load with presets
+
+The audio is deliberately approximate: it restarts on ticks and seeks, so it
+is not sample-accurate to the video.
 
 ## License
 

@@ -8,8 +8,9 @@ use egui::{
     Stroke, StrokeKind,
 };
 
+use crate::audio::Audio;
 use crate::decode::{self, Decoder, VideoInfo};
-use crate::sim::Sim;
+use crate::sim::{Mode, Sim};
 
 const BG: Color32 = Color32::from_rgb(9, 9, 12);
 const PANEL: Color32 = Color32::from_rgb(16, 16, 20);
@@ -33,6 +34,9 @@ struct Preset {
     colors: f32,
     warp: f32,
     text: f32,
+    regions: f32,
+    audio: f32,
+    mode: Mode,
 }
 
 const PRESETS: [Preset; 4] = [
@@ -45,6 +49,9 @@ const PRESETS: [Preset; 4] = [
         colors: 12.0,
         warp: 0.5,
         text: 0.55,
+        regions: 0.5,
+        audio: 0.25,
+        mode: Mode::Decay,
     },
     Preset {
         name: "codec death",
@@ -55,6 +62,9 @@ const PRESETS: [Preset; 4] = [
         colors: 5.0,
         warp: 0.8,
         text: 0.9,
+        regions: 0.9,
+        audio: 0.9,
+        mode: Mode::Chaos,
     },
     Preset {
         name: "long exposure",
@@ -65,6 +75,9 @@ const PRESETS: [Preset; 4] = [
         colors: 20.0,
         warp: 0.4,
         text: 0.35,
+        regions: 0.6,
+        audio: 0.3,
+        mode: Mode::Objects,
     },
     Preset {
         name: "heat death",
@@ -75,6 +88,9 @@ const PRESETS: [Preset; 4] = [
         colors: 4.0,
         warp: 0.9,
         text: 1.0,
+        regions: 1.0,
+        audio: 1.0,
+        mode: Mode::Faces,
     },
 ];
 
@@ -101,6 +117,9 @@ pub struct App {
     error: Option<String>,
     needs_upload: bool,
     last_update: Instant,
+    audio: Audio,
+    audio_started: bool,
+    audio_tick: u64,
 
     active_preset: Option<usize>,
     tick_secs: f64,
@@ -110,6 +129,9 @@ pub struct App {
     colors: f32,
     warp: f32,
     text: f32,
+    regions: f32,
+    mode: Mode,
+    audio_rot: f32,
 }
 
 pub fn install_style(ctx: &egui::Context) {
@@ -193,6 +215,9 @@ impl App {
             error: None,
             needs_upload: false,
             last_update: Instant::now(),
+            audio: Audio::new(),
+            audio_started: false,
+            audio_tick: 0,
             active_preset: Some(0),
             tick_secs: 5.0,
             decay: 0.35,
@@ -201,6 +226,9 @@ impl App {
             colors: 12.0,
             warp: 0.5,
             text: 0.6,
+            regions: 0.7,
+            mode: Mode::Decay,
+            audio_rot: 0.35,
         };
 
         if let Some(path) = initial {
@@ -210,6 +238,10 @@ impl App {
     }
 
     fn load_video(&mut self, path: PathBuf) {
+        self.audio.stop();
+        self.audio_started = false;
+        self.audio_tick = 0;
+
         let loaded = decode::probe(&path).and_then(|info| {
             let (w, h) = decode::preview_size(info.width, info.height);
             let decoder = Decoder::spawn(&path, &info, 0.0)?;
@@ -226,6 +258,8 @@ impl App {
                 sim.colors = self.colors;
                 sim.warp = self.warp;
                 sim.text = self.text;
+                sim.regions = self.regions;
+                sim.mode = self.mode;
                 sim.reset(0.0);
 
                 self.duration = info.duration;
@@ -249,6 +283,10 @@ impl App {
     }
 
     fn seek(&mut self, t: f64) {
+        self.audio.stop();
+        self.audio_started = false;
+        self.audio_tick = 0;
+
         let (Some(path), Some(info)) = (self.path.clone(), self.video.clone()) else {
             return;
         };
@@ -287,7 +325,23 @@ impl App {
             return;
         }
         self.playing = !self.playing;
+        if self.playing {
+            self.audio_started = false;
+        } else {
+            self.audio.stop();
+        }
         self.last_update = Instant::now();
+    }
+
+    fn start_audio(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Some(sim) = self.sim.as_ref() else {
+            return;
+        };
+        self.audio.play(&path, sim.time, self.audio_rot);
+        self.audio_started = true;
     }
 
     fn apply_preset(&mut self, index: usize) {
@@ -299,6 +353,9 @@ impl App {
         self.colors = preset.colors;
         self.warp = preset.warp;
         self.text = preset.text;
+        self.regions = preset.regions;
+        self.audio_rot = preset.audio;
+        self.mode = preset.mode;
         self.active_preset = Some(index);
 
         if let Some(sim) = self.sim.as_mut() {
@@ -309,10 +366,14 @@ impl App {
             sim.colors = preset.colors;
             sim.warp = preset.warp;
             sim.text = preset.text;
+            sim.regions = preset.regions;
+            sim.mode = preset.mode;
             sim.realign_ticks();
             sim.restart_memory();
         }
         self.needs_upload = true;
+        self.audio_started = false;
+        self.audio_tick = self.sim.as_ref().map_or(0, |sim| sim.tick_count);
     }
 
     fn time(&self) -> f64 {
@@ -366,6 +427,9 @@ impl App {
         let dt = (now - self.last_update).as_secs_f64().min(0.1);
         self.last_update = now;
 
+        let mut fresh_frame = false;
+        let mut tick_now = self.sim.as_ref().map_or(0, |sim| sim.tick_count);
+
         if self.playing {
             let mut ended = false;
 
@@ -373,8 +437,10 @@ impl App {
                 let (frame, decoder_ended) = decoder.drain();
                 if let Some(frame) = frame {
                     sim.set_frame(&frame);
+                    fresh_frame = true;
                 }
                 sim.advance(dt);
+                tick_now = sim.tick_count;
                 ended = decoder_ended;
             }
 
@@ -395,6 +461,19 @@ impl App {
                 self.playing = false;
                 self.ended = true;
             }
+        }
+
+        if self.playing {
+            let tick_changed = tick_now != self.audio_tick;
+            if tick_changed {
+                self.audio_tick = tick_now;
+            }
+            if (fresh_frame && !self.audio_started) || tick_changed {
+                self.start_audio();
+            }
+        } else {
+            self.audio.stop();
+            self.audio_started = false;
         }
 
         self.upload(ctx);
@@ -431,6 +510,8 @@ impl App {
         sim.colors = self.colors;
         sim.warp = self.warp;
         sim.text = self.text;
+        sim.regions = self.regions;
+        sim.mode = self.mode;
 
         if (sim.tick_secs - self.tick_secs).abs() > f64::EPSILON {
             sim.tick_secs = self.tick_secs;
@@ -675,6 +756,36 @@ impl App {
                 );
                 ui.add_space(16.0);
 
+                ui.label(RichText::new("MODE").size(8.5).strong().color(DIM));
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in [
+                        (Mode::Decay, "rot"),
+                        (Mode::Faces, "faces"),
+                        (Mode::Objects, "objects"),
+                        (Mode::Chaos, "chaos"),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.mode == mode,
+                                RichText::new(label).size(9.5).color(if self.mode == mode {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.mode = mode;
+                            self.active_preset = None;
+                            if let Some(sim) = self.sim.as_mut() {
+                                sim.mode = mode;
+                            }
+                        }
+                    }
+                });
+                ui.add_space(14.0);
+
                 ui.spacing_mut().slider_width = ui.available_width();
                 let mut changed = false;
 
@@ -765,6 +876,44 @@ impl App {
                     )
                     .changed()
                 };
+                ui.add_space(8.0);
+
+                changed |= {
+                    slider_label(ui, "regions", &format!("{:.2}", self.regions));
+                    ui.add(
+                        egui::Slider::new(&mut self.regions, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .changed()
+                };
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("SOUND").size(8.5).strong().color(DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("ffplay").size(8.0).color(DIM));
+                    });
+                });
+                ui.add_space(4.0);
+
+                slider_label(ui, "audio rot", &format!("{:.2}", self.audio_rot));
+                let audio_response = ui.add(
+                    egui::Slider::new(&mut self.audio_rot, 0.0..=1.0)
+                        .show_value(false)
+                        .trailing_fill(true),
+                );
+                if audio_response.changed() {
+                    self.active_preset = None;
+                }
+                if audio_response.drag_stopped()
+                    || (audio_response.changed() && !audio_response.dragged())
+                {
+                    self.audio_started = false;
+                    self.audio_tick = self.sim.as_ref().map_or(0, |sim| sim.tick_count);
+                }
 
                 if changed {
                     self.active_preset = None;
@@ -971,15 +1120,23 @@ impl App {
             Color32::from_rgb(220, 215, 232),
         );
 
+        let mut meta = format!(
+            "tick {:.1}s · next {:.1}s · {} text",
+            self.tick_secs,
+            self.next_tick_in(),
+            sim.text_tiles
+        );
+        if matches!(self.mode, Mode::Faces | Mode::Chaos) {
+            meta.push_str(&format!(" · {} faces", sim.face_tiles));
+        }
+        if matches!(self.mode, Mode::Objects | Mode::Chaos) {
+            meta.push_str(&format!(" · {} obj", sim.object_tiles));
+        }
+
         painter.text(
             egui::pos2(stage.left() + 16.0, stage.bottom() - 12.0),
             Align2::LEFT_BOTTOM,
-            format!(
-                "tick {:.1}s · next {:.1}s · {} text tiles",
-                self.tick_secs,
-                self.next_tick_in(),
-                sim.text_tiles
-            ),
+            meta,
             FontId::monospace(8.0),
             Color32::from_rgba_unmultiplied(240, 235, 250, 150),
         );
