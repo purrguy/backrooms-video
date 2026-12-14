@@ -18,6 +18,7 @@ cargo run --release -- /path/to/video.mp4
 ## What it does
 
 - Plays any format `ffmpeg` can decode.
+- Native file picker (`zenity`/`kdialog`) plus drag-and-drop.
 - Forgets on a timer you choose (0.25s to 30s).
 - Warps pixels, shifts colour channels, blurs, and collapses the palette each
   tick. Different tiles of the screen age at different rates.
@@ -32,9 +33,14 @@ cargo run --release -- /path/to/video.mp4
 |---|---|
 | `space` | play / pause |
 | `←` / `→` | seek 5s |
+| click **open video** | native file picker |
 | drop a file | open it |
+| click the empty stage | native file picker |
 | click timeline | seek |
 | sliders | tune the decay |
+
+Video files only (`mp4`, `mkv`, `mov`, `webm`, `avi`, `m4v`). For music and
+other media, use a normal player like VLC.
 
 ## Requirements
 

@@ -75,7 +75,9 @@ pub fn probe(path: &Path) -> Result<VideoInfo, String> {
     }
 
     if width == 0 || height == 0 {
-        return Err("could not read video dimensions".to_owned());
+        return Err(
+            "this file has no video stream (the forgetting player needs a video)".to_owned(),
+        );
     }
 
     Ok(VideoInfo {

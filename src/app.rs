@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Instant;
 
 use eframe::egui;
@@ -489,14 +490,22 @@ impl App {
                 if ui
                     .add_sized(
                         [ui.available_width(), 24.0],
-                        egui::Button::new(RichText::new("change video").size(9.5))
+                        egui::Button::new(RichText::new("open video").size(9.5))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::new(1.0, LINE))
                             .corner_radius(CornerRadius::same(6)),
                     )
                     .clicked()
                 {
-                    self.show_path = !self.show_path;
+                    if let Some(path) = pick_video_path() {
+                        *action = Some(Action::Open(path));
+                    } else {
+                        self.show_path = true;
+                    }
+                }
+
+                if !self.show_path && ui.small_button("paste path").clicked() {
+                    self.show_path = true;
                 }
 
                 if self.show_path {
@@ -581,7 +590,7 @@ impl App {
         });
     }
 
-    fn topbar(&mut self, ui: &mut egui::Ui) {
+    fn topbar(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         ui.horizontal_centered(|ui| {
             let (status, color) = if self.sim.is_none() {
                 ("IDLE", DIM)
@@ -621,6 +630,23 @@ impl App {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("open video").size(9.0).color(ACCENT))
+                            .fill(ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0, ACCENT_LINE))
+                            .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = pick_video_path() {
+                        *action = Some(Action::Open(path));
+                    } else {
+                        self.show_path = true;
+                    }
+                }
+                ui.add_space(8.0);
+
                 let line = if self.sim.is_none() {
                     "drop a video".to_owned()
                 } else {
@@ -889,7 +915,7 @@ impl App {
         });
     }
 
-    fn preview(&mut self, ui: &mut egui::Ui) {
+    fn preview(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
         let stage = ui.available_rect_before_wrap();
         let painter = ui.painter();
 
@@ -903,6 +929,19 @@ impl App {
 
         let (Some(sim), Some(texture)) = (self.sim.as_ref(), self.texture.as_ref()) else {
             draw_empty_stage(painter, stage);
+
+            let response = ui
+                .interact(stage, ui.scope_id().with("empty-stage"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                if let Some(path) = pick_video_path() {
+                    *action = Some(Action::Open(path));
+                }
+            }
+
+            if let Some(error) = &self.error {
+                draw_error_banner(ui.painter(), stage, error);
+            }
             return;
         };
 
@@ -956,6 +995,31 @@ impl App {
             FontId::monospace(8.0),
             Color32::from_rgba_unmultiplied(240, 235, 250, 150),
         );
+
+        if let Some(error) = &self.error {
+            draw_error_banner(painter, stage, error);
+        }
+
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            painter.rect_filled(
+                stage,
+                CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(8, 8, 12, 150),
+            );
+            painter.rect_stroke(
+                stage.shrink(2.0),
+                CornerRadius::same(10),
+                Stroke::new(2.0, ACCENT),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                stage.center(),
+                Align2::CENTER_CENTER,
+                "release to open",
+                FontId::proportional(16.0),
+                ACCENT,
+            );
+        }
     }
 
     fn apply_action(&mut self, action: Option<Action>) {
@@ -1008,7 +1072,7 @@ impl eframe::App for App {
                     .fill(PANEL)
                     .inner_margin(Margin::symmetric(18, 0)),
             )
-            .show(ui, |ui| self.topbar(ui));
+            .show(ui, |ui| self.topbar(ui, &mut action));
 
         egui::Panel::bottom("transport")
             .exact_size(82.0)
@@ -1021,7 +1085,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(BG).inner_margin(Margin::same(18)))
-            .show(ui, |ui| self.preview(ui));
+            .show(ui, |ui| self.preview(ui, &mut action));
 
         self.apply_settings();
         let acted = action.is_some();
@@ -1041,6 +1105,91 @@ fn slider_label(ui: &mut egui::Ui, label: &str, value: &str) {
         });
     });
     ui.add_space(1.0);
+}
+
+fn draw_error_banner(painter: &egui::Painter, stage: Rect, error: &str) {
+    let message: String = error
+        .lines()
+        .next()
+        .unwrap_or("could not open video")
+        .chars()
+        .take(72)
+        .collect();
+    let width = (message.chars().count() as f32 * 5.2 + 28.0).min(stage.width() - 24.0);
+    let rect = Rect::from_center_size(
+        egui::pos2(stage.center().x, stage.top() + 36.0),
+        egui::vec2(width, 24.0),
+    );
+
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(48, 16, 22, 235),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 120, 120, 110)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        message,
+        FontId::monospace(8.0),
+        DANGER,
+    );
+}
+
+fn pick_video_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let videos = PathBuf::from(&home).join("Videos");
+    let start = if videos.is_dir() {
+        format!("{}/", videos.display())
+    } else {
+        format!("{home}/")
+    };
+
+    // KDE first, then the GTK dialog. Both are optional; if neither works the
+    // caller falls back to the paste-path field.
+    if let Ok(output) = Command::new("kdialog")
+        .args([
+            "--title",
+            "Open video",
+            "--getopenfilename",
+            &start,
+            "Video files (*.mp4 *.mkv *.mov *.webm *.avi *.m4v)",
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        return None;
+    }
+
+    let filter = "Video files | *.mp4 *.mkv *.mov *.webm *.avi *.m4v";
+    if let Ok(output) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Open video",
+            &format!("--file-filter={filter}"),
+            &format!("--filename={start}"),
+        ])
+        .output()
+    {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+
+    None
 }
 
 fn draw_empty_stage(painter: &egui::Painter, rect: Rect) {
@@ -1091,14 +1240,14 @@ fn draw_empty_stage(painter: &egui::Painter, rect: Rect) {
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        "drop a video here",
+        "click or drop a video",
         FontId::proportional(15.0),
         Color32::from_rgba_unmultiplied(255, 250, 230, 150),
     );
     painter.text(
         rect.center() + egui::vec2(0.0, 20.0),
         Align2::CENTER_CENTER,
-        "or use change video in the left rail",
+        "mp4 · mkv · mov · webm",
         FontId::proportional(10.0),
         Color32::from_rgba_unmultiplied(255, 250, 230, 90),
     );
