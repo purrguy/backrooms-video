@@ -126,7 +126,7 @@ fn run_inner(
 
     if options.has_audio {
         encoder
-            .args(["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-af"])
+            .args(["-map", "1:a:0", "-c:a", "aac", "-b:a", "96k", "-af"])
             .arg(filter_chain(options.audio_rot));
     } else {
         encoder.arg("-an");
@@ -137,9 +137,9 @@ fn run_inner(
             "-c:v",
             "libx264",
             "-preset",
-            "veryfast",
+            "slow",
             "-crf",
-            "20",
+            "30",
             "-pix_fmt",
             "yuv420p",
             "-movflags",

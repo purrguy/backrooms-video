@@ -30,7 +30,8 @@ cargo run --release -- /path/to/video.mp4
 - **Sound rot:** lowpass, bit reduction, vibrato and echo. The audio restarts
   and gets re-damaged on every forget tick.
 - **Export:** renders the effect offline from 0:00 at preview resolution
-  (960px) and encodes H.264 + AAC MP4, with the same audio rot.
+  (960px) and encodes a deliberately small H.264 + AAC MP4 (CRF 30, 96k
+  audio, slow preset), with the same audio rot.
 - Keeps a little of the live video in the memory, so it never fully dies.
 - Click the timeline to seek; memory resets and rebuilds from there.
 
